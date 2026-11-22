@@ -57,7 +57,6 @@ import ru.ruscrafting.trails.api.TrailsFootTrafficService.StepResult
 import ru.ruscrafting.trails.storage.ChunkPersistentTrailStore
 import ru.ruscrafting.trails.storage.PlayerPreferencesStore
 import ru.ruscrafting.trails.storage.TrailBlockState
-import ru.ruscrafting.trails.storage.TrailChunkRecoveryJournal
 import ru.ruscrafting.trails.storage.RoadHistoryStore
 import ru.ruscrafting.trails.storage.RoadCommitRecord
 import java.nio.file.Files
@@ -167,7 +166,6 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
         val preferences: PlayerPreferencesStore,
         val historyStore: RoadHistoryStore,
         val history: LinkedHashMap<UUID, RoadCommitRecord>,
-        val recoveryJournal: TrailChunkRecoveryJournal,
     )
     private var ready = false
     internal fun isReady(): Boolean = ready
@@ -206,7 +204,7 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
             logger.warning("Could not load road-history.yml; undo history starts empty: ${error.message}")
             linkedMapOf()
         }
-        return Prepared(configuration, loaded, preferences, historyStore, history, TrailChunkRecoveryJournal(dataFolder.toPath()))
+        return Prepared(configuration, loaded, preferences, historyStore, history)
     }
 
     override fun onEnable() {
@@ -241,7 +239,7 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
             configuration = prepared.configuration
             preferences = prepared.preferences
             runtimeTasks = lifecycle.own(RuntimeTaskSupervisor(this, preferences, nativeWork(), storage))
-            blockStore = ChunkPersistentTrailStore(this, nativeWork(), prepared.recoveryJournal,
+            blockStore = ChunkPersistentTrailStore(this, nativeWork(),
                 onForeignClear = { world, chunk, position -> trailService.forgetActivity(world, chunk, position) })
             val activeStore = blockStore
             lifecycle.own(activeStore)
@@ -323,7 +321,7 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
             .getOrElse { CompletableFuture.failedFuture(it) }
         val chunks = runCatching { store?.closeAsync() ?: CompletableFuture.completedFuture(Unit) }
             .getOrElse { CompletableFuture.failedFuture(it) }
-        // Chunk/prefs futures are IO-only after cancellation; road cleanup needs future Main ticks.
+        // Only executor termination and preferences I/O remain here; road cleanup needs future Main ticks.
         attempt {
             if (::storage.isInitialized) storageDrain = storage.closeAsync {
                 var terminalFailure: Throwable? = null
@@ -689,7 +687,7 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
         if (!ready) return false
         check(Bukkit.isPrimaryThread()) { "Trails surface invalidation requires the server thread" }
         // Bound native position captures; normal construction batches keep unrelated accepted roads warm.
-        // Oversized events conservatively drop the cache before their resumable native/durable clear yields.
+        // Oversized events conservatively drop the cache before their budgeted metadata clear yields.
         if (blocks.size <= MAX_SURFACE_SPEED_INVALIDATIONS) {
             blocks.forEach { acceptedSurfaceSpeeds.remove(surfaceSpeedKey(blockOf(it))) }
         } else acceptedSurfaceSpeeds.clear()

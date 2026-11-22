@@ -7,9 +7,9 @@ import org.bukkit.block.Block
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
-import org.bukkit.event.world.ChunkLoadEvent
 import org.bukkit.event.world.ChunkUnloadEvent
 import org.bukkit.event.world.WorldSaveEvent
+import org.bukkit.persistence.PersistentDataType
 import org.bukkit.plugin.Plugin
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.core.BudgetedTaskQueue
@@ -25,7 +25,6 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 data class TrailBlockState(
     val identity: TrailIdentity?,
@@ -44,11 +43,30 @@ interface TrailBlockStore {
     fun prepare(chunk: Chunk): CompletableFuture<Unit> = CompletableFuture.completedFuture(Unit)
 }
 
-/** Native capture/publication is budgeted; decode, indexing, encoding and durable IO use workers. */
+internal interface TrailChunkPersistence {
+    fun has(chunk: Chunk, key: NamespacedKey): Boolean
+    fun read(chunk: Chunk, key: NamespacedKey): ByteArray?
+    fun write(chunk: Chunk, key: NamespacedKey, encoded: ByteArray?)
+}
+
+internal object BukkitTrailChunkPersistence : TrailChunkPersistence {
+    override fun has(chunk: Chunk, key: NamespacedKey): Boolean =
+        chunk.persistentDataContainer.has(key, PersistentDataType.BYTE_ARRAY)
+
+    override fun read(chunk: Chunk, key: NamespacedKey): ByteArray? =
+        chunk.persistentDataContainer.get(key, PersistentDataType.BYTE_ARRAY)
+
+    override fun write(chunk: Chunk, key: NamespacedKey, encoded: ByteArray?) {
+        val container = chunk.persistentDataContainer
+        if (encoded == null) container.remove(key)
+        else container.set(key, PersistentDataType.BYTE_ARRAY, encoded)
+    }
+}
+
+/** Trail metadata is cached while the chunk is loaded and saved with Paper's chunk PDC. */
 class ChunkPersistentTrailStore internal constructor(
     private val plugin: Plugin,
     private val nativeWork: BudgetedTaskQueue,
-    private val recoveryJournal: TrailChunkRecoveryJournal,
     private val corruptionSink: (Chunk, Throwable) -> Unit = { chunk, error ->
         plugin.logger.warning("Discarding invalid trail block data in ${chunk.world.name} ${chunk.x},${chunk.z}: " +
             "${error.javaClass.simpleName}: ${error.message}")
@@ -58,31 +76,24 @@ class ChunkPersistentTrailStore internal constructor(
             "${error.javaClass.simpleName}: ${error.message}")
     },
     private val persistence: TrailChunkPersistence = BukkitTrailChunkPersistence,
-    private val asyncJournal: AsyncTrailChunkJournal = AsyncTrailChunkJournal(recoveryJournal),
     private val codec: BoundedAsyncExecutor = BoundedAsyncExecutor("Trails-chunk-codec"),
     private val onForeignClear: (UUID, Long, Int) -> Unit = { _, _, _ -> },
 ) : TrailBlockStore, Listener, AutoCloseable {
     internal val storageKey = NamespacedKey(plugin, "block_states_v1")
-    private val scheduler = plugin.server.scheduler
     private var chunks = linkedMapOf<ChunkId, CachedChunk>()
     private var dirtyQueue = linkedSetOf<ChunkId>()
-    private var loadedAfterStart = mutableSetOf<ChunkId>()
-    private val retired = ConcurrentHashMap<ChunkId, CachedChunk>()
     private val failedFlushes = ConcurrentHashMap<ChunkId, Long>()
     private val cachedChunks = AtomicInteger()
     private val dirtyChunks = AtomicInteger()
-    private val durabilityPendingChunks = AtomicInteger()
     private val corruptChunks = AtomicInteger()
     private val closed = AtomicBoolean()
-    private val maintenancePending = AtomicBoolean()
     private val closeCompletion = CompletableFuture<Unit>()
     private val pendingOperations = AtomicInteger()
     private var pendingPositions = ConcurrentHashMap<PositionId, PendingPosition>()
     @Volatile private var foreignBarrier = CompletableFuture.completedFuture(Unit)
     private var foreignSequence = 0L
     private var ownSequence = 0L
-    @Volatile private var foreignCursor: ForeignCursor? = null
-    private val foreignRetryScheduled = AtomicBoolean()
+    private var foreignCursor: ForeignCursor? = null
     private var sequence = 0L
 
     override fun isReady(chunk: Chunk): Boolean {
@@ -93,8 +104,7 @@ class ChunkPersistentTrailStore internal constructor(
     fun isSettled(chunk: Chunk): Boolean {
         requirePrimaryThread()
         val entry = cached(chunk)
-        return foreignBarrier.isDone && entry.states != null && entry.tail.isDone &&
-            !entry.tail.isCompletedExceptionally && settleForeign(entry)
+        return foreignBarrier.isDone && entry.states != null && entry.tail.isDone && !entry.tail.isCompletedExceptionally
     }
 
     /** Only a live in-flight operation can reuse an accepted, separately invalidated surface read. */
@@ -102,7 +112,7 @@ class ChunkPersistentTrailStore internal constructor(
         requirePrimaryThread()
         val entry = cached(chunk)
         return entry.states != null && !entry.tail.isCompletedExceptionally && !foreignBarrier.isCompletedExceptionally &&
-            (!entry.tail.isDone || !foreignBarrier.isDone || entry.foreignClearPending)
+            (!entry.tail.isDone || !foreignBarrier.isDone)
     }
 
     internal fun hasFailedSpeedRead(chunk: Chunk): Boolean {
@@ -130,11 +140,10 @@ class ChunkPersistentTrailStore internal constructor(
         entry.tail = result
         fun admit() {
             CompletableFuture.allOf(entry.ready, chunkPredecessor.handle { _, _ -> Unit },
-                predecessor?.handle { _, _ -> Unit } ?: CompletableFuture.completedFuture(Unit)).thenCompose { awaitForeignBarrier() }
-                .thenCompose { asyncJournal.awaitClear(entry.id.worldId, entry.id.chunkKey) }.thenCompose {
-                nativeWork.call({ !closed.get() && entry.valid && chunks[entry.id] === entry }) {
+                predecessor?.handle { _, _ -> Unit } ?: CompletableFuture.completedFuture(Unit)
+            ).thenCompose { awaitForeignBarrier() }.thenCompose {
+                nativeWork.call({ isCurrent(entry) }) {
                     if (!foreignBarrier.isDone) false else {
-                        check(settleForeign(entry)) { "foreign trail clear has not reached durable acknowledgement" }
                         if (guard == null || guard.isCurrent()) operation()
                         true
                     }
@@ -163,9 +172,7 @@ class ChunkPersistentTrailStore internal constructor(
         val ownRevision = pending.ownRevision
         val before = block.blockData.asString
         return MutationGuard({
-            !closed.get() && entry.valid && chunks[entry.id] === entry &&
-                pending.foreignSequence <= capturedSequence &&
-                block.world.isChunkLoaded(block.x shr 4, block.z shr 4) &&
+            isCurrent(entry) && pending.foreignSequence <= capturedSequence &&
                 block.blockData.asString.let { actual ->
                     actual == before || pending.ownRevision > ownRevision && pending.ownData == actual
                 }
@@ -221,160 +228,65 @@ class ChunkPersistentTrailStore internal constructor(
         }
     }
 
-    private fun settleForeign(entry: CachedChunk): Boolean {
-        if (!entry.foreignClearPending) return true
-        if (asyncJournal.hasUncommittedClear(entry.id.worldId, entry.id.chunkKey)) return false
-        entry.journalRevision.set(recoveryJournal.load(entry.id.worldId, entry.id.chunkKey)?.revision ?: 0L)
-        entry.foreignClearPending = false
-        return true
-    }
-
-    /**
-     * Retains the event's reference snapshot once; native coordinates are captured one per step.
-     * The unavoidable event-list copy is proportional to the native event list, with no new gameplay
-     * cutoff. No event object or Bukkit getter is used by a worker, including after chunk unload.
-     */
+    /** Capture block coordinates in budgeted native steps without loading an absent chunk. */
     internal fun <T : Any> clearForeign(values: Collection<T>, blockOf: (T) -> Block): CompletableFuture<Unit> {
         requirePrimaryThread()
         check(!closed.get()) { "trail block store is closed" }
         if (values.isEmpty()) return CompletableFuture.completedFuture(Unit)
         if ((foreignCursor?.batches?.size ?: 0) >= MAX_PENDING_OPERATIONS)
             throw RejectedExecutionException("trail foreign event capacity is exhausted")
-        foreignSequence = Math.addExact(foreignSequence, 1L)
-        val eventSequence = foreignSequence
+
+        val eventSequence = ++foreignSequence
         val iterator = values.toList().iterator()
-        val batch = ForeignBatch(eventSequence, iterator::hasNext) { if (iterator.hasNext()) blockOf(iterator.next()) else null }
-        val cursor = foreignCursor ?: ForeignCursor(CompletableFuture<Unit>()).also {
-            foreignCursor = it
-            foreignBarrier = it.completion
+        val batch = ForeignBatch(eventSequence) { if (iterator.hasNext()) blockOf(iterator.next()) else null }
+        val existing = foreignCursor
+        if (existing != null) {
+            existing.batches.addLast(batch)
+            return existing.completion.copy()
         }
+
+        val cursor = ForeignCursor(CompletableFuture<Unit>())
         cursor.batches.addLast(batch)
-        scheduleForeign(cursor)
+        foreignCursor = cursor
+        foreignBarrier = cursor.completion
+        nativeWork.submit({ !closed.get() && foreignCursor === cursor }) { foreignStep(cursor) }.whenComplete { _, error ->
+            if (foreignCursor === cursor) foreignCursor = null
+            if (error == null) cursor.completion.complete(Unit)
+            else cursor.completion.completeExceptionally(error)
+        }
         return cursor.completion.copy()
     }
 
-    private fun scheduleForeign(cursor: ForeignCursor) {
-        if (closed.get() || foreignCursor !== cursor || cursor.running || cursor.waitingForIo) return
-        cursor.running = true
-        val admitted = nativeWork.submit({ !closed.get() && foreignCursor === cursor }) { foreignStep(cursor) }
-        admitted.whenComplete { _, error ->
-            cursor.running = false
-            if (error != null) {
-                if (!closed.get() && error.rootCause() is RejectedExecutionException) retryForeign(cursor)
-                else cursor.completion.completeExceptionally(error)
-            } else if (!closed.get() && foreignCursor === cursor && !cursor.waitingForIo && cursor.applying != null) {
-                scheduleForeign(cursor)
-            }
-        }
-    }
-
-    /** One retry tick for the whole retained barrier; rejected work keeps its numeric intent. */
-    private fun retryForeign(cursor: ForeignCursor) {
-        if (closed.get() || foreignCursor !== cursor || !foreignRetryScheduled.compareAndSet(false, true)) return
-        try {
-            scheduler.runTaskLater(plugin, Runnable {
-                foreignRetryScheduled.set(false)
-                if (!closed.get() && foreignCursor === cursor) {
-                    resumeForeign(cursor)
-                    scheduleForeign(cursor)
-                }
-            }, 1L)
-        } catch (error: Throwable) {
-            foreignRetryScheduled.set(false)
-            cursor.completion.completeExceptionally(error)
-        }
-    }
-
-    private fun resumeForeign(cursor: ForeignCursor) {
-        val resumed = cursor.resume.getAndSet(null) ?: return
-        if (cursor.failure == null) cursor.failure = resumed.failure
-        cursor.waitingForIo = false
-        if (resumed.retryAdmission) return
-        cursor.applying = resumed.positions.asSequence().flatMap { (id, positions) -> positions.asSequence().map { id to it } }.iterator()
-    }
-
-    /** Only fixed native work occupies the shared queue; I/O returns the cursor's slot. */
     private fun foreignStep(cursor: ForeignCursor): Boolean {
-        val applying = cursor.applying
-        if (applying != null) {
-            if (applying.hasNext()) {
-                val (id, position) = applying.next()
-                onForeignClear(id.worldId, id.chunkKey, position)
-                chunks[id]?.let { entry ->
-                    entry.foreignEpoch.incrementAndGet()
-                    entry.foreignClearPending = true
-                    if (entry.states?.remove(position) != null) entry.count.decrementAndGet()
-                    if (entry.states != null) markDirty(entry)
-                }
-                return false
-            }
-            cursor.applying = null
-            cursor.staged = linkedMapOf()
-        }
-        var batch = cursor.current
-        if (batch == null) {
-            batch = cursor.batches.removeFirstOrNull()
-            cursor.current = batch
-        }
-        if (batch != null) {
-            val block = batch.next()
-            if (block != null) {
-                val id = ChunkId(block.world.uid, chunkKey(block.x shr 4, block.z shr 4))
-                val packed = position(block)
-                pendingPositions[PositionId(id, packed)]?.let { it.foreignSequence = maxOf(it.foreignSequence, batch.sequence) }
-                chunks[id]?.let { it.foreignEpoch.incrementAndGet(); it.foreignClearPending = true }
-                cursor.staged.getOrPut(id) { linkedSetOf() }.add(packed)
-                return false
-            }
+        val batch = cursor.current ?: cursor.batches.removeFirstOrNull() ?: return true
+        val block = batch.next()
+        if (block == null) {
             cursor.current = null
             return false
         }
-        if (cursor.staged.isNotEmpty()) {
-            val captured = cursor.staged
-            cursor.waitingForIo = true
-            codec.submit {
-                val writes = captured.mapValues { (id, positions) ->
-                    runCatching { asyncJournal.clearPositions(id.worldId, id.chunkKey, positions) }
-                        .getOrElse { CompletableFuture.failedFuture(it) }
-                }
-                CompletableFuture.allOf(*writes.values.toTypedArray()).handle { _, _ ->
-                    var failure: Throwable? = null
-                    writes.values.forEach { write ->
-                        try { write.join() } catch (error: Throwable) {
-                            if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error)
-                        }
-                    }
-                    failure
-                }
-            }.thenCompose { it }.whenComplete { failure, error ->
-                if (error?.rootCause() is RejectedExecutionException) {
-                    // The codec lane has not admitted the numeric intent. Keep the barrier and
-                    // the staged coordinates until one coalesced retry tick can dispatch them.
-                    cursor.resume.set(ForeignResume(captured, null, retryAdmission = true))
-                    retryForeign(cursor)
-                    return@whenComplete
-                }
-                // This callback only prepares a plain numeric iterator. Native state is resumed on Main.
-                cursor.resume.set(ForeignResume(captured, error ?: failure))
-                val next = nativeWork.call({ !closed.get() && foreignCursor === cursor }) {
-                    resumeForeign(cursor)
-                    scheduleForeign(cursor)
-                }
-                next.whenComplete { _, admissionFailure ->
-                    if (admissionFailure != null) {
-                        if (!closed.get() && admissionFailure.rootCause() is RejectedExecutionException) {
-                            // The immutable numeric batch stays retained; the one retry tick resumes it.
-                            retryForeign(cursor)
-                        } else cursor.completion.completeExceptionally(admissionFailure)
-                    }
-                }
-            }
-            return true
+        cursor.current = batch
+
+        val world = block.world
+        val chunkX = block.x shr 4
+        val chunkZ = block.z shr 4
+        val id = ChunkId(world.uid, chunkKey(chunkX, chunkZ))
+        val packed = position(block)
+        pendingPositions[PositionId(id, packed)]?.let { it.foreignSequence = maxOf(it.foreignSequence, batch.sequence) }
+        onForeignClear(id.worldId, id.chunkKey, packed)
+        if (!world.isChunkLoaded(chunkX, chunkZ)) return false
+
+        val chunk = block.chunk
+        if (id !in chunks && !persistence.has(chunk, storageKey)) return false
+        val entry = cached(chunk)
+        val states = entry.states
+        if (states == null) {
+            val pending = entry.pendingClears ?: ConcurrentHashMap.newKeySet<Int>().also { entry.pendingClears = it }
+            if (pending.add(packed)) entry.revision.incrementAndGet()
+        } else if (states.remove(packed) != null) {
+            entry.count.decrementAndGet()
+            markDirty(entry)
         }
-        foreignCursor = null
-        val failure = cursor.failure
-        if (failure == null) cursor.completion.complete(Unit) else cursor.completion.completeExceptionally(failure)
-        return true
+        return false
     }
 
     override fun trackedBlocks(chunk: Chunk, limit: Int): Collection<Block> {
@@ -391,38 +303,32 @@ class ChunkPersistentTrailStore internal constructor(
         return position?.let { it to nativeBlock(chunk, it) }
     }
 
-    /** Shares at most eight encode attempts between loaded and retired chunks; Paper never waits for I/O. */
+    /** Encode at most eight dirty chunks per pass, off the server thread. */
     fun flushDirty(): Int {
         requirePrimaryThread()
         check(!closed.get()) { "trail block store is closed" }
+        if (!foreignBarrier.isDone) return 0
+
         var started = 0
         dirtyQueue.take(8).forEach { id ->
             dirtyQueue.remove(id)
-            val detached = retired[id]
             val entry = chunks[id]
-            if (detached != null) {
-                if (persistDetached(detached)) started++
-            } else if (entry != null && flushDurably(entry)) started++
-            if (retired.containsKey(id) || entry?.dirty == true || entry?.durabilityPending == true) dirtyQueue += id
-        }
-        if (maintenancePending.compareAndSet(false, true)) {
-            codec.submit { asyncJournal.reap() }.whenComplete { _, error ->
-                maintenancePending.set(false)
-                if (error != null && !closed.get()) plugin.logger.severe("Trail journal maintenance failed: $error")
+            if (entry?.dirty == true) {
+                if (flush(entry)) started++
+                if (entry.dirty) dirtyQueue += id
             }
         }
         return started
     }
 
     fun healthContribution(): RuntimeHealthContribution {
-        val failed = failedFlushes.size + asyncJournal.failureCount()
+        val healthy = failedFlushes.isEmpty()
         return RuntimeHealthContribution(
-            state = if (corruptChunks.get() == 0 && failed == 0) RuntimeHealthState.UP else RuntimeHealthState.DEGRADED,
-            recoveryBacklog = maxOf(dirtyChunks.get(), durabilityPendingChunks.get()) +
-                maxOf(recoveryJournal.size(), asyncJournal.pendingCount()) + retired.size,
+            state = if (corruptChunks.get() == 0 && healthy) RuntimeHealthState.UP else RuntimeHealthState.DEGRADED,
+            recoveryBacklog = dirtyChunks.get(),
             activeLeases = cachedChunks.get(),
             schemas = mapOf("block-storage" to TrailChunkCodec.SCHEMA_VERSION),
-            dependencies = mapOf("chunk-pdc" to (failed == 0)),
+            dependencies = mapOf("chunk-pdc" to healthy),
         )
     }
 
@@ -431,86 +337,63 @@ class ChunkPersistentTrailStore internal constructor(
     internal fun pendingPositionCount(): Int = pendingPositions.size
 
     @EventHandler(priority = EventPriority.MONITOR)
-    fun onChunkLoad(event: ChunkLoadEvent) {
-        requirePrimaryThread()
-        if (closed.get()) return
-        val id = id(event.chunk)
-        if (failedFlushes.containsKey(id) || asyncJournal.load(id.worldId, id.chunkKey) != null || retired.containsKey(id)) {
-            loadedAfterStart += id
-            prepare(event.chunk)
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
     fun onChunkUnload(event: ChunkUnloadEvent) {
         requirePrimaryThread()
-        val id = id(event.chunk)
-        val entry = chunks[id] ?: return
-        if (entry.dirty || entry.durabilityPending || asyncJournal.load(id.worldId, id.chunkKey) != null) event.isSaveChunk = true
+        val entry = chunks[id(event.chunk)] ?: return
+        val states = entry.states
+        // A small final encode fits in the unload callback, before Paper captures the chunk.
+        // Larger chunks keep their last periodic PDC flush if they unload in the middle of encoding.
+        if (event.isSaveChunk && entry.dirty && states != null && entry.count.get() <= UNLOAD_ENCODE_LIMIT) {
+            runCatching { writePdc(entry, encode(states)) }.onFailure { recordFlushFailure(entry, it) }
+        }
         entry.valid = false
         entry.ready.completeExceptionally(IllegalStateException("trail chunk unloaded during preparation"))
-        if (entry.dirty || entry.durabilityPending) {
-            retired[id] = entry
-            persistDetached(entry)
-        }
         evict(entry)
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onWorldSave(@Suppress("UNUSED_PARAMETER") event: WorldSaveEvent) { flushDirty() }
 
-    /** O(1) native detach. The durable recovery journal is authoritative when no shutdown tick remains. */
     override fun close() { closeAsync() }
 
     fun closeAsync(): CompletableFuture<Unit> {
         requirePrimaryThread()
         if (!closed.compareAndSet(false, true)) return closeCompletion.copy()
-        val detached = chunks
-        val detachedForeign = foreignCursor
-        // Only Main may inspect the detached native-reference cursor. Already captured numeric
-        // clears are drained below; an unobserved event tail cannot be reported as durable.
-        val unfinishedForeignCapture = detachedForeign?.let {
-            it.current?.hasNext?.invoke() == true || it.batches.isNotEmpty()
-        } == true
+
+        val pendingForeign = foreignCursor
         foreignCursor = null
-        detachedForeign?.completion?.completeExceptionally(IllegalStateException("trail foreign capture stopped during shutdown"))
-        chunks = linkedMapOf()
-        dirtyQueue = linkedSetOf()
-        loadedAfterStart = mutableSetOf()
+        pendingForeign?.completion?.completeExceptionally(IllegalStateException("trail foreign capture stopped during shutdown"))
+        var saveFailure: Throwable? = null
+        chunks.values.forEach { entry ->
+            entry.valid = false
+            entry.ready.completeExceptionally(IllegalStateException("trail store closed during preparation"))
+            val states = entry.states
+            if (entry.dirty && states != null && entry.chunk.isLoaded) {
+                runCatching { writePdc(entry, encode(states)) }.onFailure { error ->
+                    recordFlushFailure(entry, error)
+                    val firstFailure = saveFailure
+                    if (firstFailure == null) saveFailure = error
+                    else if (firstFailure !== error) firstFailure.addSuppressed(error)
+                }
+            }
+        }
+        chunks.clear()
+        dirtyQueue.clear()
         pendingPositions = ConcurrentHashMap()
+        failedFlushes.clear()
         cachedChunks.set(0)
         dirtyChunks.set(0)
-        durabilityPendingChunks.set(0)
         corruptChunks.set(0)
-        codec.closeAsync {
-            var failure: Throwable? = if (unfinishedForeignCapture)
-                IllegalStateException("trail foreign event capture was incomplete at shutdown") else null
-            fun attempt(operation: () -> Unit) {
-                try { operation() } catch (error: Throwable) {
-                    if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error)
-                }
-            }
-            // No Bukkit getter or native reference is consulted by this finalizer.
-            detachedForeign?.staged?.forEach { (id, positions) ->
-                if (positions.isNotEmpty()) attempt { asyncJournal.clearPositions(id.worldId, id.chunkKey, positions).join() }
-            }
-            val latest = HashMap<ChunkId, CachedChunk>()
-            (retired.values.asSequence() + detached.values.asSequence()).forEach { entry ->
-                if ((latest[entry.id]?.sequence ?: -1) < entry.sequence) latest[entry.id] = entry
-            }
-            latest.values.forEach { entry ->
-                if (entry.dirty || entry.durabilityPending) attempt {
-                    val encoded = requireNotNull(encodeStable(entry, foldRecovery = true)) { "sealed trail revision changed" }
-                    asyncJournal.commit(encoded.snapshot).join()
-                }
-            }
-            attempt { asyncJournal.closeAsync().join() }
-            failure?.let { throw it }
-        }.whenComplete { _, failure ->
-            if (failure == null) closeCompletion.complete(Unit) else closeCompletion.completeExceptionally(failure)
+        codec.closeAsync().whenComplete { _, workerFailure ->
+            val failure = saveFailure ?: workerFailure
+            if (failure == null) closeCompletion.complete(Unit)
+            else closeCompletion.completeExceptionally(failure)
         }
         return closeCompletion.copy()
     }
+
+    private fun isCurrent(entry: CachedChunk): Boolean =
+        !closed.get() && entry.valid && chunks[entry.id] === entry && entry.chunk.isLoaded
 
     private fun ready(chunk: Chunk): CachedChunk = cached(chunk).also {
         check(it.states != null) { "trail chunk must finish asynchronous preparation before native use" }
@@ -527,6 +410,7 @@ class ChunkPersistentTrailStore internal constructor(
             evict(previous)
         }
         return CachedChunk(chunk, id, ++sequence).also { entry ->
+            entry.pendingClears = previous?.pendingClears
             chunks[id] = entry
             cachedChunks.incrementAndGet()
             prepareEntry(entry).whenComplete { _, error ->
@@ -542,28 +426,25 @@ class ChunkPersistentTrailStore internal constructor(
     }
 
     private fun prepareEntry(entry: CachedChunk): CompletableFuture<Unit> =
-        awaitForeignBarrier().thenCompose { asyncJournal.awaitClear(entry.id.worldId, entry.id.chunkKey) }.thenCompose {
-            nativeWork.call({ !closed.get() && entry.valid && chunks[entry.id] === entry }) {
-                // One indivisible native BYTE_ARRAY extraction. Validation and all indexing stay on the codec worker.
+        awaitForeignBarrier().thenCompose {
+            nativeWork.call({ isCurrent(entry) }) {
                 NativeCapture(persistence.read(entry.chunk, storageKey), entry.chunk.world.minHeight,
-                    entry.chunk.world.maxHeight, entry.id in loadedAfterStart, entry.foreignEpoch.get())
+                    entry.chunk.world.maxHeight, entry.revision.get())
             }
         }.thenCompose { captured ->
             codec.submit { decode(entry, captured) }.thenCompose { prepared ->
-                nativeWork.call({ !closed.get() && entry.valid && chunks[entry.id] === entry }) {
-                    if (prepared == null || !foreignBarrier.isDone || entry.foreignEpoch.get() != captured.foreignEpoch) false
+                nativeWork.call({ isCurrent(entry) }) {
+                    if (!foreignBarrier.isDone || entry.revision.get() != captured.revision) false
                     else {
                         entry.states = prepared.states
-                        entry.count.set(prepared.count)
-                        entry.journalRevision.set(prepared.journalRevision)
-                        entry.foreignClearPending = false
+                        entry.count.set(prepared.states.size)
+                        entry.pendingClears = null
                         entry.corrupt = prepared.corruption != null
                         if (entry.corrupt) {
                             corruptChunks.incrementAndGet()
                             corruptionSink(entry.chunk, requireNotNull(prepared.corruption))
                         }
                         if (prepared.dirty) markDirty(entry) else clearFlushFailure(entry)
-                        loadedAfterStart.remove(entry.id)
                         entry.ready.complete(Unit)
                         true
                     }
@@ -573,128 +454,63 @@ class ChunkPersistentTrailStore internal constructor(
             }
         }
 
-    private fun decode(entry: CachedChunk, captured: NativeCapture): Prepared? {
-        repeat(8) {
-            try {
-                var recovery = asyncJournal.loadDurable(entry.id.worldId, entry.id.chunkKey).join()
-                val detached = retired[entry.id]
-                var corruption: Throwable? = null
-                val states = if (detached?.states != null) {
-                    val revision = detached.revision.get()
-                    LinkedHashMap(requireNotNull(detached.states)).also {
-                        if (detached.revision.get() != revision) throw TrailChunkRevisionChanged("detached trail revision changed")
-                    }
-                } else if (recovery?.baseKnown == true) TrailChunkCodec.decode(recovery.encodedStates)
-                else try {
-                    captured.bytes?.let(TrailChunkCodec::decode) ?: linkedMapOf()
-                } catch (error: Throwable) {
-                    corruption = error
-                    linkedMapOf()
-                }
-                validatePositions(states.keys, captured.minimumY, captured.maximumY)
-                if (recovery?.clearedPositions?.isNotEmpty() == true) {
-                    recovery.clearedPositions.forEach(states::remove)
-                    val folded = TrailChunkSnapshot(entry.id.worldId, entry.id.chunkKey, TrailChunkCodec.encode(states), revision = recovery.revision)
-                    asyncJournal.commit(folded).join()
-                    recovery = asyncJournal.loadDurable(entry.id.worldId, entry.id.chunkKey).join()
-                    if (recovery == null || recovery.clearedPositions.isNotEmpty() || folded.persistedRevision != recovery.revision)
-                        throw TrailChunkRevisionChanged("trail clear changed while folding the native base")
-                }
-                val encoded = TrailChunkCodec.encode(states)
-                val persisted = if (states.isEmpty()) captured.bytes == null else encoded.contentEquals(captured.bytes ?: byteArrayOf())
-                var journalRevision = recovery?.revision ?: 0L
-                if (recovery != null && persisted && captured.loadedLater && !closed.get() && entry.valid) {
-                    if (asyncJournal.acknowledge(recovery).join() == ru.arc.persistence.DurableAcknowledgementOutcome.CONTENT_MISMATCH)
-                        throw TrailChunkRevisionChanged("trail recovery changed before exact PDC acknowledgement")
-                    journalRevision = 0L
-                }
-                return Prepared(ConcurrentSkipListMap(states), states.size, !persisted || detached != null,
-                    corruption, journalRevision)
-            } catch (error: Throwable) {
-                if (error.rootCause() !is TrailChunkRevisionChanged &&
-                    !asyncJournal.hasUncommittedClear(entry.id.worldId, entry.id.chunkKey)) throw error
-            }
+    private fun decode(entry: CachedChunk, captured: NativeCapture): Prepared {
+        var corruption: TrailChunkFormatException? = null
+        val states = try {
+            captured.bytes?.let(TrailChunkCodec::decode)?.also {
+                validatePositions(it.keys, captured.minimumY, captured.maximumY)
+            } ?: linkedMapOf()
+        } catch (error: TrailChunkFormatException) {
+            corruption = error
+            linkedMapOf()
         }
-        return null
+        var dirty = corruption != null
+        entry.pendingClears?.forEach { position ->
+            if (states.remove(position) != null) dirty = true
+        }
+        return Prepared(ConcurrentSkipListMap(states), dirty, corruption)
     }
 
     private fun validatePositions(positions: Collection<Int>, minimumY: Int, maximumY: Int) {
         positions.forEach { if (TrailBlockPosition.y(it) !in minimumY until maximumY) throw TrailChunkFormatException("block position is outside the world height") }
     }
 
-    private fun flushDurably(entry: CachedChunk): Boolean {
-        if (!foreignBarrier.isDone || !settleForeign(entry)) return false
-        if ((!entry.dirty && !entry.durabilityPending) || !entry.flushing.compareAndSet(false, true)) return false
-        codec.submit {
-            val encoded = encodeStable(entry)
-            if (encoded == null) CompletableFuture.completedFuture<Encoded?>(null)
-            else asyncJournal.commit(encoded.snapshot).thenApply<Encoded?> { encoded }
-        }.thenCompose { it }.whenComplete { encoded, error ->
-            nativeWork.call({ !closed.get() && entry.valid && chunks[entry.id] === entry }) {
-                try {
-                    if (error != null && error.rootCause() !is TrailChunkRevisionChanged) recordFlushFailure(entry, error)
-                    else if (encoded != null && entry.revision.get() == encoded.revision &&
-                        entry.foreignEpoch.get() == encoded.foreignEpoch && foreignBarrier.isDone &&
-                        encoded.snapshot.persistedRevision >= 0) {
-                        entry.journalRevision.set(encoded.snapshot.persistedRevision)
-                        persistence.write(entry.chunk, storageKey, encoded.snapshot.encodedStates.takeUnless { encoded.empty })
-                        markPdcFlushed(entry)
-                        clearFlushFailure(entry)
-                    }
-                } catch (failure: Throwable) { recordFlushFailure(entry, failure) }
-            }.whenComplete { _, _ -> entry.flushing.set(false) }
-        }
-        return true
-    }
-
-    private fun persistDetached(entry: CachedChunk): Boolean {
-        if (!entry.flushing.compareAndSet(false, true)) return false
-        codec.submit {
-            val encoded = requireNotNull(encodeStable(entry, foldRecovery = true)) { "detached trail revision changed" }
-            asyncJournal.commit(encoded.snapshot)
-        }.thenCompose { it }.whenComplete { _, error ->
-            try {
-                if (error == null) {
-                    retired.remove(entry.id, entry)
-                    clearFlushFailure(entry)
-                } else if (markFlushFailure(entry)) {
-                    plugin.logger.severe("Could not persist unloaded trail chunk ${entry.id}: $error")
-                }
-            } finally { entry.flushing.set(false) }
-        }
-        return true
-    }
-
-    private fun encodeStable(entry: CachedChunk, foldRecovery: Boolean = false): Encoded? {
+    private fun flush(entry: CachedChunk): Boolean {
+        if (entry.flushing) return false
+        val states = requireNotNull(entry.states)
         val revision = entry.revision.get()
-        val foreignEpoch = entry.foreignEpoch.get()
-        var journalRevision = entry.journalRevision.get()
-        val states = LinkedHashMap(requireNotNull(entry.states))
-        if (entry.revision.get() != revision || entry.foreignEpoch.get() != foreignEpoch) return null
-        if (foldRecovery) {
-            val recovery = asyncJournal.loadDurable(entry.id.worldId, entry.id.chunkKey).join()
-            if (recovery != null) {
-                recovery.clearedPositions.forEach(states::remove)
-                journalRevision = recovery.revision
-            } else journalRevision = 0L
+        entry.flushing = true
+        codec.submit { encode(states) }.whenComplete { encoded, error ->
+            nativeWork.call({ isCurrent(entry) }) {
+                try {
+                    if (error != null) recordFlushFailure(entry, error)
+                    else if (entry.dirty && entry.revision.get() == revision && foreignBarrier.isDone) writePdc(entry, encoded)
+                } catch (failure: Throwable) {
+                    recordFlushFailure(entry, failure)
+                } finally {
+                    entry.flushing = false
+                }
+            }
         }
-        val encoded = TrailChunkCodec.encode(states)
-        if (entry.revision.get() != revision || entry.foreignEpoch.get() != foreignEpoch ||
-            !foldRecovery && entry.journalRevision.get() != journalRevision) return null
-        return Encoded(revision, TrailChunkSnapshot(entry.id.worldId, entry.id.chunkKey, encoded, revision = journalRevision), states.isEmpty(), foreignEpoch)
+        return true
+    }
+
+    private fun encode(states: Map<Int, TrailBlockState>): ByteArray? {
+        val snapshot = LinkedHashMap(states)
+        return if (snapshot.isEmpty()) null else TrailChunkCodec.encode(snapshot)
     }
 
     private fun markDirty(entry: CachedChunk) {
         entry.revision.incrementAndGet()
         dirtyQueue += entry.id
         if (!entry.dirty) { entry.dirty = true; dirtyChunks.incrementAndGet() }
-        if (!entry.durabilityPending) { entry.durabilityPending = true; durabilityPendingChunks.incrementAndGet() }
     }
 
-    private fun markPdcFlushed(entry: CachedChunk) {
+    private fun writePdc(entry: CachedChunk, bytes: ByteArray?) {
+        persistence.write(entry.chunk, storageKey, bytes)
         if (entry.dirty) { entry.dirty = false; dirtyChunks.decrementAndGet() }
-        if (entry.durabilityPending) { entry.durabilityPending = false; durabilityPendingChunks.decrementAndGet() }
         if (entry.corrupt) { entry.corrupt = false; corruptChunks.decrementAndGet() }
+        clearFlushFailure(entry)
     }
 
     private fun recordFlushFailure(entry: CachedChunk, error: Throwable) {
@@ -716,11 +532,10 @@ class ChunkPersistentTrailStore internal constructor(
 
     private fun evict(entry: CachedChunk) {
         if (chunks.remove(entry.id, entry)) {
-            if (!retired.containsKey(entry.id)) dirtyQueue.remove(entry.id)
-            loadedAfterStart.remove(entry.id)
+            dirtyQueue.remove(entry.id)
+            clearFlushFailure(entry)
             cachedChunks.decrementAndGet()
             if (entry.dirty) dirtyChunks.decrementAndGet()
-            if (entry.durabilityPending) durabilityPendingChunks.decrementAndGet()
             if (entry.corrupt) corruptChunks.decrementAndGet()
         }
     }
@@ -738,19 +553,15 @@ class ChunkPersistentTrailStore internal constructor(
         @Volatile var states: ConcurrentSkipListMap<Int, TrailBlockState>? = null
         val ready = CompletableFuture<Unit>()
         var tail = CompletableFuture.completedFuture(Unit)
-        val foreignEpoch = AtomicLong()
-        val journalRevision = AtomicLong()
-        var foreignClearPending = false
+        @Volatile var pendingClears: MutableSet<Int>? = null
         val revision = AtomicLong()
         val count = AtomicInteger()
-        val flushing = AtomicBoolean()
+        var flushing = false
         @Volatile var dirty = false
-        @Volatile var durabilityPending = false
         var corrupt = false
     }
-    private data class NativeCapture(val bytes: ByteArray?, val minimumY: Int, val maximumY: Int, val loadedLater: Boolean, val foreignEpoch: Long)
-    private data class Prepared(val states: ConcurrentSkipListMap<Int, TrailBlockState>, val count: Int, val dirty: Boolean, val corruption: Throwable?, val journalRevision: Long)
-    private data class Encoded(val revision: Long, val snapshot: TrailChunkSnapshot, val empty: Boolean, val foreignEpoch: Long)
+    private data class NativeCapture(val bytes: ByteArray?, val minimumY: Int, val maximumY: Int, val revision: Long)
+    private data class Prepared(val states: ConcurrentSkipListMap<Int, TrailBlockState>, val dirty: Boolean, val corruption: TrailChunkFormatException?)
     private data class PositionId(val chunk: ChunkId, val position: Int)
     private class PendingPosition {
         var count = 0
@@ -762,19 +573,15 @@ class ChunkPersistentTrailStore internal constructor(
         private val closed = AtomicBoolean()
         override fun close() { if (closed.compareAndSet(false, true)) release() }
     }
-    private data class ForeignBatch(val sequence: Long, val hasNext: () -> Boolean, val next: () -> Block?)
-    private data class ForeignResume(val positions: Map<ChunkId, Set<Int>>, val failure: Throwable?, val retryAdmission: Boolean = false)
+    private data class ForeignBatch(val sequence: Long, val next: () -> Block?)
     private class ForeignCursor(val completion: CompletableFuture<Unit>) {
         val batches = ArrayDeque<ForeignBatch>()
         var current: ForeignBatch? = null
-        var staged = linkedMapOf<ChunkId, MutableSet<Int>>()
-        var applying: Iterator<Pair<ChunkId, Int>>? = null
-        val resume = AtomicReference<ForeignResume?>()
-        var running = false
-        var waitingForIo = false
-        var failure: Throwable? = null
     }
-    private companion object { const val MAX_PENDING_OPERATIONS = 4096 }
+    private companion object {
+        const val MAX_PENDING_OPERATIONS = 4096
+        const val UNLOAD_ENCODE_LIMIT = 256
+    }
 }
 
 private fun Throwable.rootCause(): Throwable =

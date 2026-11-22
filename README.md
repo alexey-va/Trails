@@ -180,7 +180,7 @@ road placement. It tracks the current configured stage without replacing the blo
 advancing wear, changing player preferences or supplying a custom speed. Dry bottom
 stairs inherit their base material's existing multiplier. The service never loads
 chunks and rejects a surface changed during asynchronous metadata preparation.
-Repeated registration preserves existing counters; journal flushing remains asynchronous.
+Repeated registration preserves existing counters. Periodic chunk encoding runs off the server thread.
 
 ```bash
 ./gradlew shadowJar
@@ -189,7 +189,7 @@ Repeated registration preserves existing counters; journal flushing remains asyn
 For a focused change, run the relevant unit test explicitly, for example
 `./gradlew test --tests '*TrailsConfigurationTest' shadowJar`. Full coverage and artifact
 verification are opt-in with `./gradlew clean check shadowJar`; the deployable
-JAR is written to `build/libs/Trails-2.3.22.jar`.
+JAR is written to `build/libs/` with the release version.
 
 The Gradle wrapper is pinned to 9.6.1 with official distribution and wrapper checksums. Dependency and plugin versions
 are centralized in `gradle/libs.versions.toml`, resolved versions are committed in Gradle lock files, and Maven
@@ -198,17 +198,13 @@ repositories are restricted to the groups they are expected to serve. CI and pub
 Released `arc-core` runtime and test artifacts are resolved anonymously from the public RusCrafting Reposilite
 repository. Trails shades and relocates `arc-core-paper` for lifecycle, task ownership, and bounded runtime-health
 diagnostics; tests use `arc-core-paper-testing` to own MockBukkit's process-global lifecycle consistently. Production
-persistence remains in Trails' narrow adapters. Trail block state is decoded once per loaded chunk, served from an
-in-memory index, and flushed in round-robin batches of at most eight dirty chunks. The periodic task runs each tick;
-world-save events may also advance one batch, and unload queues its own chunk. Chunk encoding is reused
-until another mutation. A dedicated single I/O worker commits atomic recovery snapshots and acknowledges persisted
-records; world-save, chunk-load, and chunk-unload handlers never wait for filesystem I/O. Per-chunk writes coalesce
-without discarding changes to other chunks. PDC advances only after the corresponding journal commit completes.
-If a chunk unloads first, its latest immutable snapshot stays in the queue and overlays older disk data on reload.
-As with ordinary asynchronous saves, an abrupt process or host loss can lose updates that have not reached the journal;
-completed journal records survive until a later chunk load proves Paper persisted the same state. Shutdown drains writes
-for up to ten seconds, with a bounded executor termination wait, and reports persistence failures. Failed commits and
-acknowledgements remain queued for retry and appear in storage health.
+persistence remains in Trails' narrow adapters. Trail block state is decoded from the chunk's
+`trails:block_states_v1` PDC into an in-memory index. Each tick can queue up to eight dirty chunks for background
+encoding. The server thread applies current bytes to PDC before Paper saves the world. During unload, Trails can
+encode up to 256 tracked block positions directly. Larger chunks retain their last completed PDC update if an
+unload interrupts encoding. A clean stop flushes the remaining loaded dirty chunks before Paper saves them.
+An abrupt stop can lose recent updates. This release reads trail block state only from PDC, including after an
+upgrade from a release that used separate recovery files.
 
 ## Architecture
 

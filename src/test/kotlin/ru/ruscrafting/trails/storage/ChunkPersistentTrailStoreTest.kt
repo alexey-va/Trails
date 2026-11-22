@@ -5,16 +5,13 @@ import io.kotest.core.spec.style.FreeSpec
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
-import io.mockk.every
-import io.mockk.mockk
 import org.bukkit.Bukkit
 import org.bukkit.Chunk
 import org.bukkit.Material
 import org.bukkit.NamespacedKey
-import org.bukkit.World
 import org.bukkit.block.Block
-import org.bukkit.event.world.ChunkLoadEvent
 import org.bukkit.event.world.ChunkUnloadEvent
+import org.bukkit.event.world.WorldSaveEvent
 import org.bukkit.persistence.PersistentDataType
 import ru.arc.core.BoundedAsyncExecutor
 import ru.arc.core.BudgetedTaskQueue
@@ -33,7 +30,7 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
         withStore { f ->
             val block = f.block()
             val states = (0 until 10_000).associate { it to TrailBlockState(null, it) }
-            block.chunk.persistentDataContainer.set(f.store.storageKey, PersistentDataType.BYTE_ARRAY, TrailChunkCodec.encode(states))
+            f.setPdcStates(block.chunk, states)
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
@@ -55,29 +52,32 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
         }
     }
 
-    "coalesces mutations into one native PDC write and later load acknowledges exact durable bytes" {
+    "coalesces mutations into one PDC write and reopens from those bytes" {
         withStore { f ->
             val first = f.block(1, 64, 2)
             val second = f.block(15, 70, 15)
+            val chunk = first.chunk
             f.warm(first)
             val firstState = TrailBlockState(TrailIdentity("DirtPath", 0), 4)
             val secondState = TrailBlockState(null, 0)
             f.store.write(first, firstState)
             f.store.write(second, secondState)
-            first.chunk.persistentDataContainer.has(f.store.storageKey, PersistentDataType.BYTE_ARRAY) shouldBe false
+            f.pdcStates(chunk) shouldBe null
             f.store.flushDirty() shouldBe 1
             f.await { f.writes == 1 }
-            f.store.read(first) shouldBe firstState
-            f.store.read(second) shouldBe secondState
-            f.store.trackedBlocks(first.chunk) shouldContainExactlyInAnyOrder listOf(first, second)
+            f.pdcStates(chunk) shouldBe mapOf(
+                TrailBlockPosition.pack(1, 64, 2) to firstState,
+                TrailBlockPosition.pack(15, 70, 15) to secondState,
+            )
+            f.store.trackedBlocks(chunk) shouldContainExactlyInAnyOrder listOf(first, second)
             f.closeStore()
 
             f.reopen()
-            f.store.onChunkLoad(ChunkLoadEvent(first.chunk, false))
             f.warm(first)
             f.store.read(first) shouldBe firstState
             f.store.read(second) shouldBe secondState
-            f.journal.size() shouldBe 0
+            f.writes shouldBe 1
+            f.plugin.dataFolder.resolve("recovery/trail-chunks").exists() shouldBe false
         }
     }
 
@@ -85,7 +85,7 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
         withStore { f ->
             val blocks = (0 until 24).map { f.block(it * 16, 64, 0) }
             blocks.forEach { f.warm(it); f.store.write(it, TrailBlockState(null, 1)) }
-            f.store.onWorldSave(org.bukkit.event.world.WorldSaveEvent(f.world))
+            f.store.onWorldSave(WorldSaveEvent(f.world))
             f.await { f.writes == 8 }
             f.store.flushDirty() shouldBe 8
             f.await { f.writes == 16 }
@@ -95,206 +95,147 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
         }
     }
 
-    "periodic flush coalesces maintenance while the codec worker is blocked" {
+    "periodic flush does not queue duplicate encodes for a dirty chunk" {
         withStore { f ->
+            val block = f.block()
+            f.warm(block)
+            f.store.write(block, TrailBlockState(null, 3))
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
             entered.await(5, TimeUnit.SECONDS) shouldBe true
             try {
+                f.store.flushDirty() shouldBe 1
                 repeat(40) { f.store.flushDirty() shouldBe 0 }
                 val unrelated = f.codec.submit {}
                 unrelated.isCompletedExceptionally shouldBe false
+                f.writes shouldBe 0
                 release.countDown()
                 f.finish(unrelated)
+                f.await { f.writes == 1 }
+                f.pdcStates(block.chunk)?.values?.single()?.walks shouldBe 3
             } finally { release.countDown() }
         }
     }
 
-    "unload performs no native PDC mutation and retains the detached state in durable recovery" {
+    "unload saves a small dirty chunk to PDC before evicting it" {
         withStore { f ->
             val block = f.block(3, 80, 5)
+            val chunk = block.chunk
             f.warm(block)
             val expected = TrailBlockState(TrailIdentity("DirtPath", 1), 2)
             f.store.write(block, expected)
-            val event = ChunkUnloadEvent(block.chunk, false)
+            val event = ChunkUnloadEvent(chunk, true)
             f.store.onChunkUnload(event)
             event.isSaveChunk shouldBe true
             f.store.cachedChunkCount() shouldBe 0
-            f.writes shouldBe 0
-            f.await { f.journal.load(f.world.uid, block.chunk.chunkKey) != null }
-            f.closeStore()
-            f.reopen()
-            f.store.onChunkLoad(ChunkLoadEvent(block.chunk, false))
+            f.writes shouldBe 1
+            f.pdcStates(chunk) shouldBe mapOf(TrailBlockPosition.pack(3, 80, 5) to expected)
+            f.world.unloadChunk(chunk.x, chunk.z, event.isSaveChunk) shouldBe true
+
             f.warm(block)
             f.store.read(block) shouldBe expected
         }
     }
 
-    "periodic flush retries unloaded snapshots after full codec admission within the shared eight chunk limit" {
+    "unload fences pending publication for a chunk above the synchronous encode limit" {
         withStore { f ->
-            val blocks = (0 until 12).map { f.block(it * 16, 64, 0) }
-            blocks.forEachIndexed { index, block ->
-                f.warm(block)
-                f.store.write(block, TrailBlockState(null, index + 1))
-            }
-            val entered = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            val blocking = f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
-            entered.await(5, TimeUnit.SECONDS) shouldBe true
-            val queued = List(32) { f.codec.submit {} }
-            try {
-                blocks.forEach { f.store.onChunkUnload(ChunkUnloadEvent(it.chunk, false)) }
-                f.store.cachedChunkCount() shouldBe 0
-                f.store.healthContribution().dependencies["chunk-pdc"] shouldBe false
-                f.journal.size() shouldBe 0
-                f.writes shouldBe 0
-                release.countDown()
-                f.finish(CompletableFuture.allOf(blocking, *queued.toTypedArray()))
+            val block = f.block(y = 0)
+            val chunk = block.chunk
+            val saved = (0..256).associateWith { TrailBlockState(null, 8) }
+            f.setPdcStates(chunk, saved)
+            f.warm(block)
+            f.store.write(block, TrailBlockState(null, 9))
+            f.store.flushDirty() shouldBe 1
+            // Finish the encode while the owning thread has yet to publish it.
+            f.codec.submit {}.get(5, TimeUnit.SECONDS)
+            f.store.onChunkUnload(ChunkUnloadEvent(chunk, true))
+            f.store.cachedChunkCount() shouldBe 0
+            f.writes shouldBe 0
 
-                f.store.flushDirty() shouldBe 8
-                f.await { f.journal.size() == 8 }
-                f.store.flushDirty() shouldBe 4
-                f.await { f.journal.size() == 12 && f.store.healthContribution().dependencies["chunk-pdc"] == true }
-                f.store.healthContribution().recoveryBacklog shouldBe 12
-                f.writes shouldBe 0
-                f.closeStore()
-                f.reopen()
-                blocks.forEachIndexed { index, block ->
-                    f.warm(block)
-                    f.store.read(block) shouldBe TrailBlockState(null, index + 1)
-                }
-            } finally { release.countDown() }
+            f.warm(block)
+            f.store.read(block)?.walks shouldBe 8
+            f.pdcStates(chunk) shouldBe saved
+            f.writes shouldBe 0
         }
     }
 
-    "retired retry success preserves a newer preparation failure for the same chunk" {
+    "unload invalidates a pending preparation before the next capture" {
         withStore { f ->
             val block = f.block()
-            f.warm(block)
-            f.store.write(block, TrailBlockState(null, 9))
-            val entered = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            val blocking = f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
-            entered.await(5, TimeUnit.SECONDS) shouldBe true
-            val queued = List(32) { f.codec.submit {} }
-            try {
-                f.store.onChunkUnload(ChunkUnloadEvent(block.chunk, false))
-                val preparation = f.store.prepare(block.chunk)
-                f.await { preparation.isDone }
-                preparation.isCompletedExceptionally shouldBe true
-                release.countDown()
-                f.finish(CompletableFuture.allOf(blocking, *queued.toTypedArray()))
-                f.store.flushDirty() shouldBe 1
-                f.await { f.journal.size() == 1 }
-                f.finish(f.io.submit {})
-                f.store.healthContribution().dependencies["chunk-pdc"] shouldBe false
-
-                f.warm(block)
-                f.store.read(block) shouldBe TrailBlockState(null, 9)
-                f.store.flushDirty() shouldBe 1
-                f.await { f.writes == 1 }
-                f.store.healthContribution().dependencies["chunk-pdc"] shouldBe true
-            } finally { release.countDown() }
-        }
-    }
-
-    "shutdown drains a retired snapshot whose first codec admission was rejected" {
-        withStore { f ->
-            val block = f.block()
-            f.warm(block)
-            f.store.write(block, TrailBlockState(null, 9))
+            val chunk = block.chunk
+            val position = TrailBlockPosition.pack(0, 64, 0)
+            f.setPdcStates(chunk, mapOf(position to TrailBlockState(null, 4)))
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
             entered.await(5, TimeUnit.SECONDS) shouldBe true
-            repeat(32) { f.codec.submit {} }
             try {
-                f.store.onChunkUnload(ChunkUnloadEvent(block.chunk, false))
-                val closing = f.store.closeAsync()
-                closing.isDone shouldBe false
-                f.journal.size() shouldBe 0
+                val old = f.store.prepare(chunk)
+                f.await { f.reads == 1 }
+                old.isDone shouldBe false
+                f.store.onChunkUnload(ChunkUnloadEvent(chunk, true))
+                old.isCompletedExceptionally shouldBe true
+                f.store.cachedChunkCount() shouldBe 0
+
+                f.setPdcStates(chunk, mapOf(position to TrailBlockState(null, 7)))
+                val current = f.store.prepare(chunk)
                 release.countDown()
-                f.finish(closing)
-                f.closeStore()
-                f.reopen()
-                f.warm(block)
-                f.store.read(block) shouldBe TrailBlockState(null, 9)
-                f.writes shouldBe 0
+                f.finish(current)
+                f.reads shouldBe 2
+                f.store.read(block)?.walks shouldBe 7
             } finally { release.countDown() }
         }
     }
 
-    "rejected preparation of an unloaded chunk retains recovery until the next real load" {
+    "periodic flush retries a loaded dirty chunk after codec admission rejection" {
         withStore { f ->
             val block = f.block()
-            val chunk = block.chunk
-            val expected = TrailBlockState(TrailIdentity("DirtPath", 1), 9)
-            val encoded = TrailChunkCodec.encode(mapOf(TrailBlockPosition.pack(0, 64, 0) to expected))
-            f.journal.commit(TrailChunkSnapshot(f.world.uid, chunk.chunkKey, encoded))
+            f.warm(block)
+            val state = TrailBlockState(null, 9)
+            f.store.write(block, state)
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             val blocking = f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
             entered.await(5, TimeUnit.SECONDS) shouldBe true
             val queued = List(32) { f.codec.submit {} }
             try {
-                val preparation = f.store.prepare(chunk)
-                f.await { preparation.isDone }
-                preparation.isCompletedExceptionally shouldBe true
-                f.store.onChunkUnload(ChunkUnloadEvent(chunk, false))
+                f.store.flushDirty() shouldBe 1
+                f.await { f.failures.isNotEmpty() }
+                f.store.healthContribution().dependencies["chunk-pdc"] shouldBe false
+                f.pdcStates(block.chunk) shouldBe null
                 release.countDown()
                 f.finish(CompletableFuture.allOf(blocking, *queued.toTypedArray()))
-                repeat(40) { f.store.flushDirty() shouldBe 0 }
-                f.finish(f.codec.submit {})
-                f.store.cachedChunkCount() shouldBe 0
-                f.reads shouldBe 1
-                f.writes shouldBe 0
-                f.journal.load(f.world.uid, chunk.chunkKey)?.encodedStates?.contentEquals(encoded) shouldBe true
-                f.store.healthContribution().dependencies["chunk-pdc"] shouldBe false
-                f.store.healthContribution().recoveryBacklog shouldBe 1
 
-                f.store.onChunkLoad(ChunkLoadEvent(chunk, false))
-                f.warm(block)
-                f.store.read(block) shouldBe expected
-                f.store.healthContribution().dependencies["chunk-pdc"] shouldBe false
                 f.store.flushDirty() shouldBe 1
                 f.await { f.writes == 1 }
+                f.pdcStates(block.chunk)?.values?.single() shouldBe state
                 f.store.healthContribution().dependencies["chunk-pdc"] shouldBe true
-                f.store.onChunkUnload(ChunkUnloadEvent(chunk, true))
-                f.store.onChunkLoad(ChunkLoadEvent(chunk, false))
-                f.warm(block)
-                f.journal.size() shouldBe 0
             } finally { release.countDown() }
         }
     }
 
-    "failed native PDC mutation leaves the acknowledged journal authoritative until a later capture" {
+    "failed PDC mutation keeps the loaded chunk dirty for the next flush" {
         withStore { f ->
             val block = f.block(7, 81, 9)
             f.warm(block)
             val expected = TrailBlockState(TrailIdentity("DirtPath", 2), 6)
             f.store.write(block, expected)
             f.failWrites = true
-            f.store.flushDirty()
+            f.store.flushDirty() shouldBe 1
             f.await { f.failures.isNotEmpty() }
             f.store.healthContribution().state shouldBe RuntimeHealthState.DEGRADED
-            block.chunk.persistentDataContainer.has(f.store.storageKey, PersistentDataType.BYTE_ARRAY) shouldBe false
-            f.closeStore()
+            f.pdcStates(block.chunk) shouldBe null
+
             f.failWrites = false
-            f.reopen()
-            f.store.onChunkLoad(ChunkLoadEvent(block.chunk, false))
-            f.warm(block)
-            f.store.read(block) shouldBe expected
-            f.store.flushDirty()
-            f.await { block.chunk.persistentDataContainer.has(f.store.storageKey, PersistentDataType.BYTE_ARRAY) }
-            f.store.onChunkUnload(ChunkUnloadEvent(block.chunk, true))
-            f.store.onChunkLoad(ChunkLoadEvent(block.chunk, false))
-            f.warm(block)
-            f.journal.size() shouldBe 0
+            f.store.flushDirty() shouldBe 1
+            f.await { f.writes == 1 }
+            f.pdcStates(block.chunk) shouldBe mapOf(TrailBlockPosition.pack(7, 81, 9) to expected)
+            f.store.healthContribution().state shouldBe RuntimeHealthState.UP
         }
     }
 
-    "clearing a final entry removes the PDC payload after worker durability" {
+    "clearing a final entry removes the PDC payload" {
         withStore { f ->
             val block = f.block(4, 66, 7)
             f.warm(block)
@@ -309,7 +250,7 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
         }
     }
 
-    "corrupt native payload is reported on Main and is repaired by the durable worker pipeline" {
+    "corrupt PDC payload is reported on the primary thread and cleared on flush" {
         withStore { f ->
             val block = f.block(4, 66, 7)
             block.chunk.persistentDataContainer.set(f.store.storageKey, PersistentDataType.BYTE_ARRAY, byteArrayOf(1, 2, 3, 4, 5))
@@ -324,72 +265,64 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
         }
     }
 
-    "close returns during blocked journal IO and retains the latest unloaded revision after actual drain" {
+    "shutdown writes the latest loaded state directly to PDC with an encode queued" {
         withStore { f ->
             val block = f.block()
+            val chunk = block.chunk
             f.warm(block)
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
-            f.io.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
+            f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
             entered.await(5, TimeUnit.SECONDS) shouldBe true
             try {
                 f.store.write(block, TrailBlockState(null, 1))
-                f.store.flushDirty()
-                f.store.write(block, TrailBlockState(null, 9))
-                f.store.onChunkUnload(ChunkUnloadEvent(block.chunk, true))
-                repeat(8) { f.store.flushDirty() shouldBe 0 }
+                f.store.flushDirty() shouldBe 1
+                val latest = TrailBlockState(null, 9)
+                f.store.write(block, latest)
+
                 val closing = f.store.closeAsync()
                 closing.isDone shouldBe false
-                f.writes shouldBe 0
-                val observer = f.store.closeAsync()
-                observer.cancel(false)
+                f.pdcStates(chunk) shouldBe mapOf(TrailBlockPosition.pack(0, 64, 0) to latest)
+                f.store.closeAsync().cancel(false)
                 release.countDown()
                 f.finish(closing)
                 f.closeStore()
                 f.reopen()
                 f.warm(block)
-                f.store.read(block)?.walks shouldBe 9
+                f.store.read(block) shouldBe latest
+                f.writes shouldBe 1
             } finally { release.countDown() }
         }
     }
 
-    "foreign reference can become unloaded before capture without any cold chunk getter" {
+    "foreign clear skips an unloaded reference without capturing its PDC" {
         withStore { f ->
-            val real = f.block()
-            val packed = TrailBlockPosition.pack(0, 64, 0)
-            real.chunk.persistentDataContainer.set(f.store.storageKey, PersistentDataType.BYTE_ARRAY,
-                TrailChunkCodec.encode(mapOf(packed to TrailBlockState(null, 9))))
-            val coldWorld = mockk<World>()
-            every { coldWorld.uid } returns f.world.uid
-            every { coldWorld.isChunkLoaded(any<Int>(), any<Int>()) } returns false
-            val reference = mockk<Block>()
-            every { reference.world } returns coldWorld
-            every { reference.x } returns 0
-            every { reference.y } returns 64
-            every { reference.z } returns 0
-            every { reference.chunk } throws AssertionError("foreign cursor cold-loaded a chunk")
-            val cleared = f.store.clearForeign(listOf(reference)) { it }
-            f.finish(cleared)
-            val patch = requireNotNull(f.journal.load(f.world.uid, real.chunk.chunkKey))
-            patch.baseKnown shouldBe false
-            patch.clearedPositions shouldBe setOf(packed)
-            f.closeStore()
-            f.reopen()
-            f.warm(real)
-            f.store.read(real) shouldBe null
-            f.store.write(real, TrailBlockState(null, 1))
-            f.store.flushDirty()
-            f.await { f.writes == 1 }
-            f.store.read(real)?.walks shouldBe 1
+            val block = f.block()
+            val chunk = block.chunk
+            val saved = mapOf(TrailBlockPosition.pack(0, 64, 0) to TrailBlockState(null, 9))
+            f.setPdcStates(chunk, saved)
+            f.world.unloadChunk(chunk.x, chunk.z, true) shouldBe true
+            f.world.isChunkLoaded(chunk.x, chunk.z) shouldBe false
+            f.finish(f.store.clearForeign(listOf(block)) { it })
+
+            f.world.isChunkLoaded(chunk.x, chunk.z) shouldBe false
+            f.store.cachedChunkCount() shouldBe 0
+            f.reads shouldBe 0
+            f.writes shouldBe 0
+            f.warm(block)
+            f.store.read(block) shouldBe saved.values.single()
+            f.pdcStates(block.chunk) shouldBe saved
         }
     }
 
-    "foreign barrier invalidates only older affected guards and preserves a newer walk" {
+    "foreign barrier fences a staged flush and older affected guards while preserving a newer walk" {
         withStore { f ->
             val affected = f.block()
             val unaffected = f.block(1, 64, 0)
             f.warm(affected)
             f.store.write(affected, TrailBlockState(null, 8))
+            f.store.flushDirty() shouldBe 1
+            f.codec.submit {}.get(5, TimeUnit.SECONDS)
             var oldApplied = false
             var unrelatedApplied = false
             val old = f.store.whenReady(affected.chunk, f.store.mutationGuard(affected)) { oldApplied = true }
@@ -403,6 +336,10 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
             unrelatedApplied shouldBe true
             f.store.read(affected)?.walks shouldBe 1
             f.store.pendingPositionCount() shouldBe 0
+            f.writes shouldBe 0
+            f.store.flushDirty() shouldBe 1
+            f.await { f.writes == 1 }
+            f.pdcStates(affected.chunk)?.values?.single()?.walks shouldBe 1
         }
     }
 
@@ -427,7 +364,7 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
                 release.countDown()
                 // Each same-chunk continuation deliberately waits for its predecessor and
                 // native.call has separate marshal/admission ticks. Drive all 4096 actual
-                // completions instead of imposing the small IO-fixture's eight-second budget.
+                // completions instead of imposing the fixture's usual eight-second deadline.
                 f.finish(CompletableFuture.allOf(*accepted.toTypedArray(), cleared), timeoutSeconds = 30)
                 completed shouldBe 4096
                 f.store.pendingOperationCount() shouldBe 0
@@ -437,49 +374,74 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
 
     "foreign cursor completes beyond the legacy allocation hint while earlier work remains pending" {
         withStore(maximumPending = 1) { f ->
+            val block = f.block()
+            f.warm(block)
+            f.store.write(block, TrailBlockState(null, 8))
             var release = false
             val blocker = f.queue.submit({ true }) { release }
-            val cleared = f.store.clearForeign(listOf(f.block())) { it }
-            f.finish(cleared)
+            f.finish(f.store.clearForeign(listOf(block)) { it })
             blocker.isDone shouldBe false
-            f.journal.size() shouldBe 1
+            f.store.read(block) shouldBe null
             release = true
             f.finish(blocker)
         }
     }
 
-    "shutdown persists captured foreign coordinates and fails the actual drain for an uncaptured native tail" {
+    "foreign clear leaves a loaded chunk without trail metadata cold" {
         withStore { f ->
-            val blocks = (0 until 20).map { f.block(it, 64, 0) }
-            val clearing = f.store.clearForeign(blocks) { it }
-            f.tick()
-            clearing.isDone shouldBe false
-            shouldThrow<java.util.concurrent.CompletionException> { f.closeStore() }
-            clearing.isCompletedExceptionally shouldBe true
-            val persisted = f.journal.load(f.world.uid, blocks.first().chunk.chunkKey)
-            requireNotNull(persisted).clearedPositions.size shouldBe 7
+            val block = f.block()
+            f.finish(f.store.clearForeign(listOf(block)) { it })
+            f.store.cachedChunkCount() shouldBe 0
+            f.reads shouldBe 0
+            f.writes shouldBe 0
         }
     }
 
-    "codec admission overload retains the numeric foreign clear and its unfinished barrier until retry" {
+    "shutdown persists applied foreign clears and cancels the pending cursor" {
         withStore { f ->
+            val blocks = (0 until 16).map { f.block(it, 64, 0) }
+            val chunk = blocks.first().chunk
+            f.warm(blocks.first())
+            val state = TrailBlockState(null, 9)
+            blocks.forEach { f.store.write(it, state) }
+            val clearing = f.store.clearForeign(blocks.drop(1)) { it }
+            f.await { f.store.trackedBlocks(chunk).size < blocks.size }
+            clearing.isDone shouldBe false
+            val expected = f.store.trackedBlocks(chunk).associate { TrailBlockPosition.pack(it.x, it.y, it.z) to state }
+
+            f.closeStore()
+            clearing.isCompletedExceptionally shouldBe true
+            f.pdcStates(chunk) shouldBe expected
+        }
+    }
+
+    "a cold loaded foreign clear survives rejected preparation and removes only its position" {
+        withStore { f ->
+            val affected = f.block()
+            val unaffected = f.block(1, 64, 0)
+            val chunk = affected.chunk
+            val kept = mapOf(TrailBlockPosition.pack(1, 64, 0) to TrailBlockState(null, 11))
+            f.setPdcStates(chunk, kept + (TrailBlockPosition.pack(0, 64, 0) to TrailBlockState(null, 9)))
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
-            f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
+            val blocking = f.codec.submit { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
             entered.await(5, TimeUnit.SECONDS) shouldBe true
-            repeat(32) { f.codec.submit {} }
+            val queued = List(32) { f.codec.submit {} }
             try {
-                val clearing = f.store.clearForeign(listOf(f.block())) { it }
-                repeat(20) { f.tick() }
-                clearing.isDone shouldBe false
-                f.journal.size() shouldBe 0
-                var unrelated = false
-                f.finish(f.queue.call({ true }) { unrelated = true })
-                unrelated shouldBe true
+                f.finish(f.store.clearForeign(listOf(affected)) { it })
+                val rejected = f.store.prepare(chunk)
+                f.await { rejected.isDone }
+                rejected.isCompletedExceptionally shouldBe true
+                f.writes shouldBe 0
                 release.countDown()
-                f.finish(clearing)
-                requireNotNull(f.journal.load(f.world.uid, f.block().chunk.chunkKey)).clearedPositions shouldBe
-                    setOf(TrailBlockPosition.pack(0, 64, 0))
+                f.finish(CompletableFuture.allOf(blocking, *queued.toTypedArray()))
+
+                f.warm(affected)
+                f.store.read(affected) shouldBe null
+                f.store.read(unaffected) shouldBe kept.values.single()
+                f.store.flushDirty() shouldBe 1
+                f.await { f.writes == 1 }
+                f.pdcStates(chunk) shouldBe kept
             } finally { release.countDown() }
         }
     }
@@ -508,10 +470,6 @@ private class StoreFixture(private val paper: MockBukkitTestRuntime, maximumPend
     val scheduler = TestTaskScheduler()
     val scope = LifecycleTaskScope(scheduler)
     val queue = BudgetedTaskQueue(scope, maximumSteps = 7, nanoTime = { 0L }, maximumPending = maximumPending)
-    var journal = TrailChunkRecoveryJournal(plugin.dataFolder.toPath())
-        private set
-    var io = BoundedAsyncExecutor("trail-test-journal", 1, 32)
-        private set
     var codec = BoundedAsyncExecutor("trail-test-codec", 1, 32)
         private set
     var reads = 0
@@ -520,6 +478,11 @@ private class StoreFixture(private val paper: MockBukkitTestRuntime, maximumPend
     val corruptions = mutableListOf<Throwable>()
     val failures = mutableListOf<Throwable>()
     private val persistence = object : TrailChunkPersistence {
+        override fun has(chunk: Chunk, key: NamespacedKey): Boolean {
+            Bukkit.isPrimaryThread() shouldBe true
+            return BukkitTrailChunkPersistence.has(chunk, key)
+        }
+
         override fun read(chunk: Chunk, key: NamespacedKey): ByteArray? {
             Bukkit.isPrimaryThread() shouldBe true
             reads++
@@ -536,13 +499,21 @@ private class StoreFixture(private val paper: MockBukkitTestRuntime, maximumPend
         private set
     private var closedStore = false
 
-    private fun createStore() = ChunkPersistentTrailStore(plugin, queue, journal,
+    private fun createStore() = ChunkPersistentTrailStore(plugin, queue,
         corruptionSink = { _, error -> Bukkit.isPrimaryThread() shouldBe true; corruptions += error },
         persistenceFailureSink = { _, error -> Bukkit.isPrimaryThread() shouldBe true; failures += error },
-        persistence = persistence, asyncJournal = AsyncTrailChunkJournal(journal, io), codec = codec)
+        persistence = persistence, codec = codec)
 
     fun block(x: Int = 0, y: Int = 64, z: Int = 0): Block = world.getBlockAt(x, y, z).also { it.type = Material.GRASS_BLOCK }
     fun warm(block: Block) { finish(store.prepare(block.chunk)) }
+
+    fun setPdcStates(chunk: Chunk, states: Map<Int, TrailBlockState>) {
+        chunk.persistentDataContainer.set(store.storageKey, PersistentDataType.BYTE_ARRAY, TrailChunkCodec.encode(states))
+    }
+
+    fun pdcStates(chunk: Chunk): Map<Int, TrailBlockState>? =
+        chunk.persistentDataContainer.get(store.storageKey, PersistentDataType.BYTE_ARRAY)?.let(TrailChunkCodec::decode)
+
     fun tick() { scheduler.tick(); paper.performTicks(1); Thread.sleep(1) }
     fun await(timeoutSeconds: Long = 8, condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
@@ -556,8 +527,6 @@ private class StoreFixture(private val paper: MockBukkitTestRuntime, maximumPend
     }
     fun reopen() {
         check(closedStore)
-        journal = TrailChunkRecoveryJournal(plugin.dataFolder.toPath())
-        io = BoundedAsyncExecutor("trail-test-journal-reopened", 1, 32)
         codec = BoundedAsyncExecutor("trail-test-codec-reopened", 1, 32)
         store = createStore()
         closedStore = false

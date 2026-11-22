@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.27
+
+- Store trail block progress directly in the existing chunk PDC and remove the per-chunk recovery journal.
+- Keep periodic chunk encoding off the server thread and save through Paper's normal chunk lifecycle.
+
 ## 2.3.5 — 2026-10-05
 
 This Spigot release includes the changes made in 2.3.2–2.3.5.

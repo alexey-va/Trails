@@ -21,7 +21,7 @@ shape or chunk scan. Larger events invalidate the whole read cache conservativel
 and retain the existing resumable capture; they do not synchronously traverse
 their full block set. Native replacement, accepted metadata removal, cold
 or unregistered roads, different worlds, disabled worlds, reload and failed read
-barriers retain ordinary speed. Mutation, protection and durable journal gates
+barriers retain ordinary speed. Mutation, protection and pending metadata gates
 remain unchanged. Public API and Core dependencies do not change.
 
 Configured road multipliers, work-action intervals, output quantities, prices
