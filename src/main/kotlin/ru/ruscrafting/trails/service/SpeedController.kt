@@ -7,6 +7,7 @@ import kotlin.math.abs
 interface WalkSpeedTarget {
     val id: UUID
     var walkSpeed: Float
+    val deferSpeedChange: Boolean get() = false
 }
 
 class SpeedController {
@@ -47,7 +48,11 @@ class SpeedController {
                     subject.walkSpeed > target -> maxOf(subject.walkSpeed - step, target)
                     else -> target
                 }
-            subject.walkSpeed = next
+            // Even writing the current speed sends the whole abilities packet on Paper.
+            if (next != subject.walkSpeed) {
+                if (subject.deferSpeedChange) return@forEach
+                subject.walkSpeed = next
+            }
             state.lastApplied = next
             if (approximately(next, state.baseline) && approximately(state.multiplier, 1.0)) states.remove(uuid)
         }
@@ -55,7 +60,8 @@ class SpeedController {
 
     fun restore(subject: WalkSpeedTarget) {
         val state = states.remove(subject.id) ?: return
-        if (approximately(subject.walkSpeed, state.lastApplied)) subject.walkSpeed = state.baseline
+        val current = subject.walkSpeed
+        if (current != state.baseline && approximately(current, state.lastApplied)) subject.walkSpeed = state.baseline
     }
 
     fun restoreAll(subjects: Map<UUID, WalkSpeedTarget>) {
