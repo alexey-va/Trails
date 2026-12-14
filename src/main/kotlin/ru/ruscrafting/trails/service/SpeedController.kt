@@ -31,10 +31,11 @@ class SpeedController {
         }
     }
 
-    fun tick(subjects: Map<UUID, WalkSpeedTarget>, step: Float) {
+    fun tick(resolve: (UUID) -> WalkSpeedTarget?, step: Float) {
         require(step > 0.0F) { "step must be positive" }
-        states.entries.forEach { (uuid, state) ->
-            val subject = subjects[uuid]
+        if (states.isEmpty()) return
+        states.forEach { uuid, state ->
+            val subject = resolve(uuid)
             if (subject == null) {
                 states.remove(uuid)
                 return@forEach
@@ -64,8 +65,8 @@ class SpeedController {
         if (current != state.baseline && approximately(current, state.lastApplied)) subject.walkSpeed = state.baseline
     }
 
-    fun restoreAll(subjects: Map<UUID, WalkSpeedTarget>) {
-        states.keys.toList().forEach { uuid -> subjects[uuid]?.let(::restore) ?: states.remove(uuid) }
+    fun restoreAll(resolve: (UUID) -> WalkSpeedTarget?) {
+        states.keys.toList().forEach { uuid -> resolve(uuid)?.let(::restore) ?: states.remove(uuid) }
     }
 
     fun isActive(uuid: UUID): Boolean = states.containsKey(uuid)

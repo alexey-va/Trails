@@ -24,6 +24,7 @@ internal class RuntimeTaskSupervisor(
     private val speedTarget: (Player) -> WalkSpeedTarget = ::BukkitWalkSpeedTarget,
 ) : AutoCloseable {
     private var tasks: RuntimeTasks? = null
+    private val onlineSpeedTarget: (UUID) -> WalkSpeedTarget? = { id -> plugin.server.getPlayer(id)?.let(speedTarget) }
 
     fun reconfigure(
         settings: TrailsSettings,
@@ -40,7 +41,11 @@ internal class RuntimeTaskSupervisor(
         player: Player,
         multiplier: Double,
         immediate: Boolean,
-    ) = speedController.target(speedTarget(player), multiplier, immediate)
+    ) {
+        if (multiplier != 1.0 || speedController.isActive(player.uniqueId)) {
+            speedController.target(speedTarget(player), multiplier, immediate)
+        }
+    }
 
     fun restoreSpeed(player: Player) = speedController.restore(speedTarget(player))
 
@@ -65,7 +70,7 @@ internal class RuntimeTaskSupervisor(
                 plugin.server.scheduler.runTaskTimer(
                     plugin,
                     Runnable {
-                        speedController.tick(onlineSpeedTargets(), settings.speedBoostStep.toFloat())
+                        speedController.tick(onlineSpeedTarget, settings.speedBoostStep.toFloat())
                     },
                     0L,
                     settings.speedBoostInterval,
@@ -90,10 +95,7 @@ internal class RuntimeTaskSupervisor(
         }
     }
 
-    private fun restoreAllSpeeds() = speedController.restoreAll(onlineSpeedTargets())
-
-    private fun onlineSpeedTargets(): Map<UUID, WalkSpeedTarget> =
-        plugin.server.onlinePlayers.associate { it.uniqueId to speedTarget(it) }
+    private fun restoreAllSpeeds() = speedController.restoreAll(onlineSpeedTarget)
 
     private data class RuntimeTasks(
         val speed: BukkitTask,
