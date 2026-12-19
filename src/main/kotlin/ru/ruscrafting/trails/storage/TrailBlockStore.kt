@@ -17,6 +17,7 @@ import ru.arc.observability.RuntimeHealthContribution
 import ru.arc.observability.RuntimeHealthState
 import ru.ruscrafting.trails.domain.TrailIdentity
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentSkipListMap
@@ -142,7 +143,7 @@ class ChunkPersistentTrailStore internal constructor(
             CompletableFuture.allOf(entry.ready, chunkPredecessor.handle { _, _ -> Unit },
                 predecessor?.handle { _, _ -> Unit } ?: CompletableFuture.completedFuture(Unit)
             ).thenCompose { awaitForeignBarrier() }.thenCompose {
-                nativeWork.call({ isCurrent(entry) }) {
+                callNative(entry) {
                     if (!foreignBarrier.isDone) false else {
                         if (guard == null || guard.isCurrent()) operation()
                         true
@@ -395,6 +396,12 @@ class ChunkPersistentTrailStore internal constructor(
     private fun isCurrent(entry: CachedChunk): Boolean =
         !closed.get() && entry.valid && chunks[entry.id] === entry && entry.chunk.isLoaded
 
+    // Codec completions may arrive during the final PDC flush. Only inspect the thread-safe
+    // flags here; the loaded-chunk check still runs on the primary thread.
+    private fun <T> callNative(entry: CachedChunk, operation: () -> T): CompletableFuture<T> =
+        if (closed.get() || !entry.valid) CompletableFuture.failedFuture(CancellationException("Trail chunk retired"))
+        else nativeWork.call({ isCurrent(entry) }, operation)
+
     private fun ready(chunk: Chunk): CachedChunk = cached(chunk).also {
         check(it.states != null) { "trail chunk must finish asynchronous preparation before native use" }
     }
@@ -427,13 +434,13 @@ class ChunkPersistentTrailStore internal constructor(
 
     private fun prepareEntry(entry: CachedChunk): CompletableFuture<Unit> =
         awaitForeignBarrier().thenCompose {
-            nativeWork.call({ isCurrent(entry) }) {
+            callNative(entry) {
                 NativeCapture(persistence.read(entry.chunk, storageKey), entry.chunk.world.minHeight,
                     entry.chunk.world.maxHeight, entry.revision.get())
             }
         }.thenCompose { captured ->
             codec.submit { decode(entry, captured) }.thenCompose { prepared ->
-                nativeWork.call({ isCurrent(entry) }) {
+                callNative(entry) {
                     if (!foreignBarrier.isDone || entry.revision.get() != captured.revision) false
                     else {
                         entry.states = prepared.states
@@ -481,7 +488,7 @@ class ChunkPersistentTrailStore internal constructor(
         val revision = entry.revision.get()
         entry.flushing = true
         codec.submit { encode(states) }.whenComplete { encoded, error ->
-            nativeWork.call({ isCurrent(entry) }) {
+            callNative(entry) {
                 try {
                     if (error != null) recordFlushFailure(entry, error)
                     else if (entry.dirty && entry.revision.get() == revision && foreignBarrier.isDone) writePdc(entry, encoded)

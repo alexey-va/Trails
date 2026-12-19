@@ -73,6 +73,8 @@ class RoadManager internal constructor(
         surfacePolicy = RoadSurfacePolicy(newSettings)
     }
 
+    internal fun debugCounts() = "road_sessions=${sessions.size} road_mutations=${pendingMutations.size} road_loads=${pendingLoads.size}"
+
     fun profiles(): Collection<String> = settings.profiles.keys
 
     fun isCapturing(player: Player): Boolean = sessions.containsKey(player.uniqueId)

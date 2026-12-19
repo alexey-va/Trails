@@ -39,15 +39,18 @@ inserted as non-parsing placeholders.
 
 Useful operator commands:
 
+- `/trails admin` shows trail and road availability and permitted maintenance commands to online players with `trails.admin` and the local console.
+- `/trails debug` prints a read-only snapshot of storage queues, movement, decay and road activity in the local server console only. It never loads chunks or scans worlds.
+- `/trails qa` keeps the `trails.debug` permission for the explicit inspection and test operations below.
 - `/trails reload` validates and atomically applies both configuration files.
 - `/trails validate` validates files on disk without applying them.
 - `/trails status` shows schema versions, world scope, loaded definitions, and integration state.
 - `/trails give inspect [player]` gives the tagged inspection stick.
 - `/trails give advance [player]` gives the tagged trail-advance shovel.
-- `/trails debug inspect [world x y z]` prints stable trail, biome, stage, progress, and decay-edge fields.
-- `/trails debug pulse <count> [player]` applies 1–100 real movement samples through the target player's normal gates.
-- `/trails debug decay [world x y z]` exercises one protected natural-decay step.
-- `/trails debug stats` prints stable loaded-chunk, stage, decay-cycle, protection-veto, and movement-cost counters.
+- `/trails qa inspect [world x y z]` prints stable trail, biome, stage, progress, and decay-edge fields.
+- `/trails qa pulse <count> [player]` applies 1–100 real movement samples through the target player's normal gates.
+- `/trails qa decay [world x y z]` exercises one protected natural-decay step.
+- `/trails qa stats` prints stable loaded-chunk, stage, decay-cycle, protection-veto, and movement-cost counters.
 - `/trails build list [profile]` shows localized descriptions for all road profiles or one selected profile.
 - `/trails build start <profile> [player]` starts a client-only road preview while the player walks.
 - `/trails build commit [player]`, `cancel`, `status`, and `undo` manage the bounded road plan.

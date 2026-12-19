@@ -7,6 +7,7 @@ import io.kotest.matchers.floats.shouldBeExactly
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.bukkit.Material
 import org.bukkit.Location
@@ -44,6 +45,8 @@ import ru.ruscrafting.trails.bukkit.TrailToolKind
 import ru.ruscrafting.trails.domain.TrailIdentity
 import ru.ruscrafting.trails.integration.TrailsPlaceholderExpansion
 import ru.ruscrafting.trails.storage.TrailBlockState
+import ru.ruscrafting.trails.storage.TrailChunkCodec
+import ru.ruscrafting.trails.storage.TrailBlockPosition
 import java.nio.file.Files
 
 class TrailsPluginIntegrationTest :
@@ -108,11 +111,17 @@ class TrailsPluginIntegrationTest :
             val adminRoutes = server.getCommandTabComplete(admin, "trails ")
             adminRoutes shouldContain "reload"
             adminRoutes shouldContain "build"
-            adminRoutes shouldContain "debug"
+            adminRoutes shouldNotContain "debug"
+            adminRoutes shouldContain "admin"
+            adminRoutes shouldContain "qa"
+            regularRoutes shouldNotContain "admin"
+            regularRoutes shouldNotContain "qa"
             adminRoutes shouldNotContain "road"
             server.getCommandTabComplete(admin, "trails build start ") shouldContain "rustic"
             server.getCommandTabComplete(admin, "trails build list ") shouldContain "forest_walk"
-            server.getCommandTabComplete(admin, "trails debug ") shouldContain "stats"
+            server.getCommandTabComplete(admin, "trails debug ") shouldBe emptyList()
+            server.getCommandTabComplete(admin, "paths dEbUg pulse 5 ") shouldBe emptyList()
+            server.getCommandTabComplete(admin, "trails qa ") shouldContain "stats"
 
             server.dispatchCommand(admin, "trails road list rustic") shouldBe true
             PlainTextComponentSerializer.plainText().serialize(checkNotNull(admin.nextComponentMessage())) shouldContain
@@ -176,6 +185,10 @@ class TrailsPluginIntegrationTest :
             )
 
             plugin.reloadTrails().awaitTrails(plugin.server as ServerMock).isSuccess shouldBe true
+            player.isOp = true
+            server.getCommandTabComplete(player, "footpaths deb") shouldBe emptyList()
+            server.dispatchCommand(player, "footpaths debug") shouldBe true
+            PlainTextComponentSerializer.plainText().serialize(checkNotNull(player.nextComponentMessage())) shouldContain "permission"
             server.dispatchCommand(player, "footpaths off") shouldBe true
             plugin.trailsEnabled(player.uniqueId) shouldBe false
         }
@@ -349,6 +362,32 @@ class TrailsPluginIntegrationTest :
 
             block.type shouldBe Material.GRASS_BLOCK
             plugin.inspectTrail(block) shouldBe null
+        }
+
+        "disable with a pending chunk capture preserves dirty PDC and retires the capture without errors" {
+            val world = server.addSimpleWorld("shutdown")
+            val player = server.addPlayer("ShutdownWalker")
+            val block = world.getBlockAt(0, 64, 0).fallbackGrass(plugin)
+            plugin.forceTrail(player, block)
+            val latest = requireNotNull(plugin.inspectTrail(block))
+            val cold = world.getChunkAt(4, 0)
+            val key = NamespacedKey(plugin, "block_states_v1")
+            val original = TrailChunkCodec.encode(mapOf(TrailBlockPosition.pack(1, 64, 0) to TrailBlockState(null, 9)))
+            cold.persistentDataContainer.set(key, PersistentDataType.BYTE_ARRAY, original)
+            val pending = plugin.awaitTrailData(cold)
+            // Admit the capture to the native queue, but do not execute its next tick.
+            server.scheduler.performTicks(1)
+            pending.isDone shouldBe false
+            val warnings = plugin.captureTrailWarnings {
+                server.pluginManager.disablePlugin(plugin)
+                plugin.drained().awaitTrails(server)
+            }
+            pending.isCompletedExceptionally shouldBe true
+            val stored = requireNotNull(block.chunk.persistentDataContainer.get(key, PersistentDataType.BYTE_ARRAY))
+            TrailChunkCodec.decode(stored)[TrailBlockPosition.pack(0, 64, 0)] shouldBe latest
+            cold.persistentDataContainer.get(key, PersistentDataType.BYTE_ARRAY) shouldBe original
+            warnings shouldNotContain "Could not prepare trail chunk"
+            warnings shouldNotContain "Trail decay cycle failed"
         }
 
         "teleport and plugin shutdown restore managed speed and cancel runtime tasks" {
@@ -703,41 +742,86 @@ class TrailsPluginIntegrationTest :
             target.inventory.contents.filterNotNull().single().let(plugin::toolKind) shouldBe TrailToolKind.INSPECT
         }
 
-        "debug commands support player-relative and console-coordinate inspection" {
+        "only the local console can read a bounded snapshot and repeated reads do not touch the trail" {
+            val admin = server.addPlayer("TrailAdmin").also { it.isOp = true }
+            val tester = server.addPlayer("TrailTester").also { it.addAttachment(plugin, "trails.debug", true) }
+            val observer = server.addPlayer("TrailObserver").also { it.addAttachment(plugin, "trails.admin", true) }
+            val plain = PlainTextComponentSerializer.plainText()
+            val block = admin.world.getBlockAt(4, 64, 3).also { it.type = Material.GRASS_BLOCK }
+            admin.teleport(Location(admin.world, 4.5, 65.0, 3.5))
+            for (player in listOf(admin, tester, observer)) {
+                for (line in listOf("paths DeBuG", "trails debug pulse 5", "paths debug stats", "trails debug invalid")) {
+                    server.dispatchCommand(player, line) shouldBe true
+                    plain.serialize(checkNotNull(player.nextComponentMessage())) shouldContain "permission"
+                }
+                server.getCommandTabComplete(player, "paths de") shouldBe emptyList()
+            }
+            server.dispatchCommand(tester, "paths admin") shouldBe true
+            plain.serialize(checkNotNull(tester.nextComponentMessage())) shouldContain "permission"
+            server.getCommandTabComplete(tester, "paths qa ") shouldContain "inspect"
+            server.dispatchCommand(observer, "paths ADMIN") shouldBe true
+            plain.serialize(checkNotNull(observer.nextComponentMessage())) shouldContain "Roads disabled"
+            observer.nextComponentMessage() shouldBe null
+            server.dispatchCommand(admin, "trails admin") shouldBe true
+            val summary = List(4) { plain.serialize(checkNotNull(admin.nextComponentMessage())) }.joinToString("\n")
+            summary shouldContain "/trails status"
+            summary shouldContain "/trails validate"
+            summary shouldContain "/trails reload"
+            summary shouldNotContain "debug"
+            val console = server.consoleSender
+            server.getCommandTabComplete(console, "trails de") shouldContain "debug"
+            fun snapshot(): String {
+                server.dispatchCommand(console, "paths DeBuG") shouldBe true
+                return plain.serialize(checkNotNull(console.nextComponentMessage()))
+            }
+            val before = snapshot()
+            for (field in listOf("action=snapshot", "version=${plugin.pluginMeta.version}", "ready=true", "storage=up",
+                "pending_operations=", "dirty_chunks=", "movement_samples=", "road_sessions=0", "CoreProtect=")) before shouldContain field
+            before shouldNotContain admin.name
+            before shouldNotContain "scan_limit"
+            server.dispatchCommand(console, "trails debug pulse 10 TrailAdmin") shouldBe true
+            plain.serialize(checkNotNull(console.nextComponentMessage())) shouldContain "Invalid command arguments"
+            snapshot() shouldBe before
+            block.type shouldBe Material.GRASS_BLOCK
+            server.dispatchCommand(console, "trails admin") shouldBe true
+            plain.serialize(checkNotNull(console.nextComponentMessage())) shouldContain "Roads disabled"
+        }
+
+        "QA commands support player-relative and console-coordinate inspection" {
             val world = server.addSimpleWorld("debug_world")
             val regular = server.addPlayer("DebugRegular")
             val admin = server.addPlayer("DebugAdmin").also { it.isOp = true }
             val block = world.getBlockAt(4, 64, -3).fallbackGrass(plugin)
             admin.teleport(Location(world, 4.5, 65.0, -2.5))
 
-            server.dispatchCommand(regular, "trails debug inspect") shouldBe true
+            server.dispatchCommand(regular, "trails qa inspect") shouldBe true
             PlainTextComponentSerializer.plainText().serialize(checkNotNull(regular.nextComponentMessage())) shouldContain
                 "permission"
-            server.dispatchCommand(regular, "trails debug stats") shouldBe true
+            server.dispatchCommand(regular, "trails qa stats") shouldBe true
             PlainTextComponentSerializer.plainText().serialize(checkNotNull(regular.nextComponentMessage())) shouldContain
                 "permission"
 
-            server.dispatchCommand(admin, "trails debug inspect") shouldBe true
+            server.dispatchCommand(admin, "trails qa inspect") shouldBe true
             val playerInspect = PlainTextComponentSerializer.plainText().serialize(awaitTrailsMessage(server, admin::nextComponentMessage))
             playerInspect shouldContain "TRAILS_DEBUG action=inspect"
             playerInspect shouldContain "world=debug_world"
             playerInspect shouldContain "x=4 y=64 z=-3"
 
-            server.dispatchCommand(server.consoleSender, "trails debug pulse 5 DebugAdmin") shouldBe true
+            server.dispatchCommand(server.consoleSender, "trails qa pulse 5 DebugAdmin") shouldBe true
             val pulse = PlainTextComponentSerializer.plainText().serialize(awaitTrailsMessage(server, server.consoleSender::nextComponentMessage))
             pulse shouldContain "TRAILS_DEBUG action=pulse pulses=5"
             block.type shouldBe Material.DIRT
 
-            server.dispatchCommand(server.consoleSender, "trails debug inspect debug_world 4 64 -3") shouldBe true
+            server.dispatchCommand(server.consoleSender, "trails qa inspect debug_world 4 64 -3") shouldBe true
             val consoleInspect = PlainTextComponentSerializer.plainText().serialize(awaitTrailsMessage(server, server.consoleSender::nextComponentMessage))
             consoleInspect shouldContain "trail=DirtPath"
             consoleInspect shouldContain "stage=1"
 
-            server.dispatchCommand(server.consoleSender, "trails debug pulse 101 DebugAdmin") shouldBe true
+            server.dispatchCommand(server.consoleSender, "trails qa pulse 101 DebugAdmin") shouldBe true
             PlainTextComponentSerializer.plainText().serialize(checkNotNull(server.consoleSender.nextComponentMessage())) shouldContain
                 "error=count_out_of_range"
 
-            server.dispatchCommand(server.consoleSender, "trails debug stats") shouldBe true
+            server.dispatchCommand(server.consoleSender, "trails qa stats") shouldBe true
             val stats = PlainTextComponentSerializer.plainText().serialize(checkNotNull(server.consoleSender.nextComponentMessage()))
             stats shouldContain "TRAILS_DEBUG action=stats"
             stats shouldContain "tracked=1"

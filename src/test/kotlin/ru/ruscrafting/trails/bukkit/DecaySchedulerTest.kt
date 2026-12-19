@@ -2,6 +2,8 @@ package ru.ruscrafting.trails.bukkit
 
 import io.kotest.core.spec.style.FreeSpec
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
 import io.mockk.every
 import io.mockk.mockk
 import org.bukkit.Bukkit
@@ -11,11 +13,18 @@ import ru.arc.core.BudgetedTaskQueue
 import ru.arc.core.LifecycleTaskScope
 import ru.arc.core.TestTaskScheduler
 import ru.arc.paper.testing.MockBukkitTestRuntime
+import ru.ruscrafting.trails.captureTrailWarnings
 import ru.ruscrafting.trails.config.TrailsSettings
 import ru.ruscrafting.trails.service.TrailService
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
+
+private enum class PreparationExit(val description: String) {
+    UNLOAD("an unloaded cold chunk does not abandon later loaded decay chunks"),
+    FAILED("a preparation failure in a still-loaded decay chunk remains exceptional"),
+    SHUTDOWN("closing decay while waiting for a cold chunk does not schedule another native callback"),
+}
 
 class DecaySchedulerTest :
     FreeSpec({
@@ -41,9 +50,8 @@ class DecaySchedulerTest :
         }
 
 
-        listOf(true, false).forEach { unload ->
-            (if (unload) "an unloaded cold chunk does not abandon later loaded decay chunks"
-             else "a preparation failure in a still-loaded decay chunk remains exceptional") {
+        PreparationExit.entries.forEach { exit ->
+            exit.description {
                 MockBukkitTestRuntime.open().use { paper ->
                     val plugin = paper.createSimplePlugin("TrailDecayUnload")
                     val world = paper.addSimpleWorld("decay")
@@ -83,22 +91,31 @@ class DecaySchedulerTest :
                         repeat(100) { if (preparations == 0) scheduler.tick() }
                         preparations shouldBe 1
                         cycle.isDone shouldBe false
-                        if (unload) world.unloadChunk(cold.x, cold.z) shouldBe true
-                        prepared.completeExceptionally(failure)
-                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
-                        while (!cycle.isDone && System.nanoTime() < deadline) {
-                            scheduler.tick()
-                            Thread.sleep(1)
+                        if (exit == PreparationExit.UNLOAD) world.unloadChunk(cold.x, cold.z) shouldBe true
+                        if (exit == PreparationExit.SHUTDOWN) decay.close()
+                        val pending = scheduler.pendingCount()
+                        val warnings = plugin.captureTrailWarnings {
+                            prepared.completeExceptionally(failure)
+                            if (exit == PreparationExit.SHUTDOWN) scheduler.pendingCount() shouldBe pending
+                            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+                            while (!cycle.isDone && System.nanoTime() < deadline) {
+                                scheduler.tick()
+                                Thread.sleep(1)
+                            }
                         }
                         cycle.isDone shouldBe true
-                        cycle.isCompletedExceptionally shouldBe !unload
-                        if (unload) {
+                        cycle.isCompletedExceptionally shouldBe (exit != PreparationExit.UNLOAD)
+                        if (exit == PreparationExit.FAILED) warnings shouldContain "Trail decay cycle failed"
+                        else warnings shouldNotContain "Trail decay cycle failed"
+                        if (exit == PreparationExit.UNLOAD) {
                             cycle.join()
                             changed shouldBe 1
                             decay.snapshot().changedBlocks shouldBe 1
                         } else {
-                            val cause = cycle.handle { _, error -> error }.join()
-                            generateSequence(cause) { it.cause }.last() shouldBe failure
+                            if (exit == PreparationExit.FAILED) {
+                                val cause = cycle.handle { _, error -> error }.join()
+                                generateSequence(cause) { it.cause }.last() shouldBe failure
+                            }
                             changed shouldBe 0
                         }
                     } finally {

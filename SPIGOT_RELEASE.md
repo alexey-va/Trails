@@ -15,7 +15,7 @@ Trails naturally turns frequently walked terrain into configurable paths. Versio
 
 - Biome-specific natural trails, subtle progress effects, a localized inspector progress bar, protected worn shoulders, and edge-first idle decay.
 - Correct stair alignment across wide-road transition rows, including corners and backwards route capture.
-- `/trails debug stats` for loaded trail stages, decay activity, protection vetoes, and average movement-processing cost.
+- `/trails qa stats` for loaded trail stages, decay activity, protection vetoes, and average movement-processing cost.
 - Fixes for zero-chance progression, walk-counter overflow, transient state cleanup, and corrupt road history.
 - Optional ARC telemetry remains optional: Trails works without ARC or its API. The bundled shared runtime is updated to arc-core 2.7.18.
 
@@ -52,7 +52,8 @@ Replace the old JAR with `Trails-2.3.5.jar` and restart the server. Keep your ex
 - `/trails build start <profile> [player]`
 - `/trails build commit|cancel|status|undo [player]`
 - `/trails reload`, `/trails validate`, `/trails status`
-- `/trails debug inspect|pulse|decay|stats` for bounded operator QA from a player or console
+- `/trails admin` for the maintenance overview, `/trails debug` for local console snapshots
+- `/trails qa inspect|pulse|decay|stats` for bounded operator QA from a player or console
 
 See `plugin.yml` for the complete permission list. Roads are disabled by default and must be explicitly enabled and scoped to worlds in `roads.yml`.
 

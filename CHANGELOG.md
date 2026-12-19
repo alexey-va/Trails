@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.30
+
+- Add `/trails admin` and a read-only local-console `/trails debug` snapshot.
+- Move the existing inspect, pulse, decay and stats actions to `/trails qa` under the same `trails.debug` permission.
+- Stop decay and flush dirty chunks before cancelling queued work on shutdown. Late chunk and decay callbacks no longer schedule work after their owners close.
+
 ## 2.3.27
 
 - Store trail block progress directly in the existing chunk PDC and remove the per-chunk recovery journal.

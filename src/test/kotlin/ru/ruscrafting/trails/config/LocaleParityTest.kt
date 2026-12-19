@@ -32,6 +32,8 @@ class LocaleParityTest :
 
                 val locale = LocaleService.load(folder, "ru-RU", "trails")
                 locale.formatName shouldBe "minimessage"
+                locale.renderLegacy("messages.adminRoadsOff", mapOf("%trail-count%" to "12")) shouldContain "12"
+                LocaleService.load(folder, "ru-RU", "footpaths").renderLegacy("messages.adminValidate") shouldContain "/trails validate"
                 locale.renderLegacy("messages.toggledOnOther", mapOf("%name%" to "<red>Игрок")) shouldContain "<red>Игрок"
             } finally {
                 runtime.close()

@@ -60,7 +60,12 @@ class DecayScheduler(
         return result.copy()
     }
 
-    private fun advance(cycle: Cycle): CompletableFuture<Unit> = nativeWork.call({ !closed }) {
+    // The queue checks its predicate at execution, after registering a Bukkit callback.
+    private fun <T> callNative(operation: () -> T): CompletableFuture<T> =
+        if (closed) CompletableFuture.failedFuture(CancellationException("Decay scheduler is closed"))
+        else nativeWork.call({ !closed }, operation)
+
+    private fun advance(cycle: Cycle): CompletableFuture<Unit> = callNative {
         captureChunk(cycle)
     }.thenCompose { it }.thenCompose { batch ->
         if (batch == null) finishCycle(cycle) else storage.submit {
@@ -68,7 +73,7 @@ class DecayScheduler(
             val candidates = if (settings.decayEdgeFirst && batch.edges.isNotEmpty()) batch.edges else batch.idle
             val count = sampleSize(candidates.size, settings.decayFraction, random.nextDouble())
             Selection(candidates.size, candidates.shuffled(random).take(count))
-        }.thenCompose { selection -> nativeWork.call({ !closed }) {
+        }.thenCompose { selection -> callNative {
             cycle.candidateBlocks += selection.candidateCount
             val selected = selection.blocks.iterator()
             nativeWork.submit({ !closed }) {
@@ -155,7 +160,7 @@ class DecayScheduler(
         }.thenCompose {
             val preparation = waiting
             if (preparation == null) CompletableFuture.completedFuture(batch) else preparation.handle { _, failure -> failure }.thenCompose { failure ->
-                nativeWork.call({ !closed }) {
+                callNative {
                     val chunk = cycle.chunk
                     // Unloading an optional decay chunk invalidates its preparation normally;
                     // it must not abandon every later chunk in this world inventory.

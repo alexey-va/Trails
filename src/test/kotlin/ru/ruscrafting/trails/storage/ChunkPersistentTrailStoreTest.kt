@@ -4,6 +4,7 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FreeSpec
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import org.bukkit.Bukkit
 import org.bukkit.Chunk
@@ -19,8 +20,10 @@ import ru.arc.core.LifecycleTaskScope
 import ru.arc.core.TestTaskScheduler
 import ru.arc.observability.RuntimeHealthState
 import ru.arc.paper.testing.MockBukkitTestRuntime
+import ru.ruscrafting.trails.captureTrailWarnings
 import ru.ruscrafting.trails.domain.TrailIdentity
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -284,14 +287,28 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
                 closing.isDone shouldBe false
                 f.pdcStates(chunk) shouldBe mapOf(TrailBlockPosition.pack(0, 64, 0) to latest)
                 f.store.closeAsync().cancel(false)
+                val pending = f.scheduler.pendingCount()
                 release.countDown()
-                f.finish(closing)
+                closing.get(5, TimeUnit.SECONDS)
+                f.scheduler.pendingCount() shouldBe pending
                 f.closeStore()
                 f.reopen()
                 f.warm(block)
                 f.store.read(block) shouldBe latest
                 f.writes shouldBe 1
             } finally { release.countDown() }
+        }
+    }
+
+    "a failed final PDC write still fails the shutdown drain and reports its cause" {
+        withStore { f ->
+            val block = f.block()
+            f.warm(block)
+            f.store.write(block, TrailBlockState(null, 9))
+            f.failWrites = true
+            val failure = shouldThrow<CompletionException> { f.closeStore() }
+            failure.cause shouldBe f.failures.single()
+            failure.cause?.message shouldBe "simulated native PDC failure"
         }
     }
 
@@ -429,9 +446,13 @@ class ChunkPersistentTrailStoreTest : FreeSpec({
             val queued = List(32) { f.codec.submit {} }
             try {
                 f.finish(f.store.clearForeign(listOf(affected)) { it })
-                val rejected = f.store.prepare(chunk)
-                f.await { rejected.isDone }
-                rejected.isCompletedExceptionally shouldBe true
+                val warnings = f.plugin.captureTrailWarnings {
+                    val rejected = f.store.prepare(chunk)
+                    f.await { rejected.isDone }
+                    rejected.isCompletedExceptionally shouldBe true
+                }
+                warnings shouldContain "Could not prepare trail chunk"
+                f.store.healthContribution().state shouldBe RuntimeHealthState.DEGRADED
                 f.writes shouldBe 0
                 release.countDown()
                 f.finish(CompletableFuture.allOf(blocking, *queued.toTypedArray()))

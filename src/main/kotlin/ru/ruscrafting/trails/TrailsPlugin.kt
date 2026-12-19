@@ -315,11 +315,14 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
                 if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error)
             }
         }
+        // Closing the queue completes pending captures synchronously. Retire their consumers
+        // and flush loaded chunks before cancellation can resume them on a disabled plugin.
+        if (::runtimeTasks.isInitialized) attempt { runtimeTasks.close() }
+        val chunks = runCatching { store?.closeAsync() ?: CompletableFuture.completedFuture(Unit) }
+            .getOrElse { CompletableFuture.failedFuture(it) }
         attempt { queue?.close() }
         attempt { lifecycle.close() }
         if (roads != null) nativeCleanupTail = runCatching { roads.closeAsync() }
-            .getOrElse { CompletableFuture.failedFuture(it) }
-        val chunks = runCatching { store?.closeAsync() ?: CompletableFuture.completedFuture(Unit) }
             .getOrElse { CompletableFuture.failedFuture(it) }
         // Only executor termination and preferences I/O remain here; road cleanup needs future Main ticks.
         attempt {
@@ -380,6 +383,35 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
         if (pluginRuntime == null) return CompletableFuture.completedFuture(Result.failure(IllegalStateException("Trails is closed")))
         val activeConfiguration = configuration
         return storage.submit { runCatching { activeConfiguration.load(reload = true).settings } }
+    }
+
+    internal fun denyAccess(sender: CommandSender) = sender.sendMessage(locale.render("messages.noPerm"))
+
+    internal fun showAdmin(sender: CommandSender) {
+        val summary = when {
+            !ready -> "adminStarting"
+            roadSettings.enabled -> "adminRoadsOn"
+            else -> "adminRoadsOff"
+        }
+        sender.sendMessage(locale.render("messages.$summary", mapOf("%trail-count%" to settings.definitions.size.toString())))
+        if (!ready) return
+        if (blockStore.healthContribution().state != ru.arc.observability.RuntimeHealthState.UP) {
+            sender.sendMessage(locale.render("messages.adminStorageWarning"))
+        }
+        if (sender.hasPermission("trails.status")) sender.sendMessage(locale.render("messages.adminStatus"))
+        if (sender.hasPermission("trails.validate")) sender.sendMessage(locale.render("messages.adminValidate"))
+        if (sender.hasPermission("trails.reload")) sender.sendMessage(locale.render("messages.adminReload"))
+    }
+
+    internal fun debugSnapshot(): String {
+        val base = "TRAILS_DEBUG action=snapshot version=${pluginMeta.version} ready=$ready"
+        if (!ready) return "$base storage=unavailable"
+        val store = blockStore.healthContribution()
+        return "$base config=${settings.configVersion} trails=${settings.definitions.size} world_mode=${settings.worldMode} " +
+            "roads=${roadSettings.enabled} ${roadManager.debugCounts()} reload=${reloadInFlight?.isDone == false} " +
+            "storage=${store.state.wireName} cached_chunks=${store.activeLeases} dirty_chunks=${store.recoveryBacklog} " +
+            "pending_operations=${blockStore.pendingOperationCount()} pending_positions=${blockStore.pendingPositionCount()} " +
+            "pending_movements=${movements.size} ${activityCounters()} ${integrationSummary()}"
     }
 
     fun showStatus(sender: CommandSender) {
@@ -842,9 +874,6 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
                 if (scanTruncated) break@scan
             }
         }
-        val decay = runtimeTasks.decayStats()
-        val samples = movementSamples.sum()
-        val averageMicros = if (samples == 0L) 0L else movementProcessingNanos.sum() / samples / 1_000L
         val visibleStages = stages.entries.take(DEBUG_STATS_MAX_STAGE_GROUPS)
         val hiddenStageBlocks = stages.entries.drop(DEBUG_STATS_MAX_STAGE_GROUPS).sumOf { it.value }
         val stageSummary =
@@ -862,6 +891,16 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
             "scan_truncated=$scanTruncated",
             "terminal=$terminalBlocks",
             "unresolved=$unresolvedBlocks",
+            activityCounters(),
+            "stages=$stageSummary",
+        ).joinToString(" ")
+    }
+
+    private fun activityCounters(): String {
+        val decay = runtimeTasks.decayStats()
+        val samples = movementSamples.sum()
+        val averageMicros = if (samples == 0L) 0L else movementProcessingNanos.sum() / samples / 1_000L
+        return listOf(
             "decay_enabled=${decay.enabled}",
             "decay_last_ms=${decay.ranAtMillis}",
             "decay_sampled_chunks=${decay.sampledChunks}",
@@ -872,7 +911,6 @@ open class TrailsPlugin : JavaPlugin(), TrailsFootTrafficService {
             "protection_vetoes=${protectionVetoes.sum()}",
             "movement_samples=$samples",
             "movement_avg_us=$averageMicros",
-            "stages=$stageSummary",
         ).joinToString(" ")
     }
 

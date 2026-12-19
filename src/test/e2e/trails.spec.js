@@ -134,11 +134,11 @@ test('native idle decay regresses a worn trail after the fixture idle window', a
   const diagnose = async (phase) => {
     console.log(`TRAILS_DECAY_DIAGNOSTIC phase=${phase} wall_ms=${Date.now()} client_material=${blockAt(player, 1, 32)} player=${player.bot.entity.position}`);
     const commands = [
-      'trails debug inspect world 1 64 32',
+      'trails qa inspect world 1 64 32',
       `minecraft:execute if loaded 1 64 32 run tellraw ${player.username} {"text":"decay-diagnostic-target-loaded-${phase}"}`,
     ];
     // Stats enumerates chunk metadata, so only request it after the original oracle failed.
-    if (phase === 'failure') commands.unshift('trails debug stats');
+    if (phase === 'failure') commands.unshift('trails qa stats');
     await consoleCommands(server, player, commands);
   };
   await diagnose('before_wait');
