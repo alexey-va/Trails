@@ -119,8 +119,7 @@ test('native trail speed boost applies on a worn block and restores after leavin
   await walkLaps(player, signal);
   await hasBlock(player, 1, 24, 'dirt', signal);
   await player.teleport(0.5, 65, 24.5);
-  const boosted = await observeWalkingSpeed(player, (speed) => speed > 0.1001, () => walkToX(player, 1.7, signal), signal);
-  assert.ok(boosted > 0.1, `Expected native trail speed above 0.1, got ${boosted}`);
+  await observeWalkingSpeed(player, (speed) => speed > 0.1001, () => walkToX(player, 1.7, signal), signal);
   const restored = await observeWalkingSpeed(player, (speed) => speed <= 0.10001, () => walkToX(player, 3.5, signal), signal);
   assert.ok(Math.abs(restored - 0.1) <= 0.00001, `Expected native speed to restore to 0.1, got ${restored}`);
 });
@@ -162,7 +161,6 @@ test('native idle decay regresses a worn trail after the fixture idle window', a
     await diagnose('failure').catch((diagnosticError) => console.error('Decay diagnostic failed', diagnosticError));
     throw error;
   }
-  assert.equal(blockAt(player, 1, 32), 'grass_block');
 });
 
 test('road preview is private; commit and undo update both clients', async ({ player, server, createPlayer, signal }) => {
@@ -188,8 +186,22 @@ test('road preview is private; commit and undo update both clients', async ({ pl
   await expect(player).toHaveReceivedMessage(/Committed \d+ road blocks/);
   await hasBlock(player, 2, 16, 'dirt_path', signal);
   await hasBlock(observer, 2, 16, 'dirt_path', signal);
+  // A later edit must veto the whole undo, including the untouched start of the road.
+  await hasBlock(observer, 4, 16, 'dirt_path', signal);
+  await consoleCommands(server, observer, ['minecraft:setblock 4 64 16 gold_block']);
+  await hasBlock(player, 4, 16, 'gold_block', signal);
+  player.chat('/trails build undo');
+  await expect(player).toHaveReceivedMessage('Undo stopped because at least one road block changed');
+  const preserved = randomUUID();
+  server.execute(`minecraft:execute if block 2 64 16 dirt_path if block 4 64 16 gold_block run tellraw ${observer.username} {"text":"${preserved}"}`);
+  await expect(observer).toHaveReceivedMessage(preserved);
+  await consoleCommands(server, observer, ['minecraft:setblock 4 64 16 dirt_path']);
+  await hasBlock(player, 4, 16, 'dirt_path', signal);
   player.chat('/trails build undo');
   await expect(player).toHaveReceivedMessage(/Restored \d+ blocks from the last road commit/);
   await hasBlock(player, 2, 16, 'grass_block', signal);
   await hasBlock(observer, 2, 16, 'grass_block', signal);
+  await hasBlock(observer, 4, 16, 'grass_block', signal);
+  player.chat('/trails build undo');
+  await expect(player).toHaveReceivedMessage('There is no road commit to undo.');
 });

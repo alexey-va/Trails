@@ -29,7 +29,15 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - run: ./gradlew --no-daemon --build-cache test shadowJar verifyPluginArtifact
+      - uses: alexey-va/arc-core/.github/actions/paper-tests@2613a0d44e2c3da0edb728d68b7e5e3794a5cf1f
+      - run: ./gradlew --init-script "$PAPER_TEST_INIT" --no-daemon --build-cache test shadowJar verifyPluginArtifact
+      - name: Save JVM test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trails-tests
+          path: build/test-results/test/*.xml
+          retention-days: 7
 
   e2e:
     runs-on: ubuntu-latest
@@ -44,17 +52,13 @@ jobs:
           distribution: temurin
           java-version: "25"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - name: Download immutable native cleanup provider
-        run: |
-          mkdir -p build/e2e-runtime
-          curl --fail --location --retry 3 --output build/e2e-runtime/ArcCore-0.1.13.jar https://repo.rus-crafting.ru/grocermc/ru/ruscrafting/ArcCore/0.1.13/ArcCore-0.1.13.jar
-          echo '952cca75616a433f7ee02ea0a0d078b4b88291dafd62e7acb415be3952dbef10  build/e2e-runtime/ArcCore-0.1.13.jar' | sha256sum --check --strict
+      - uses: alexey-va/arc-core/.github/actions/paper-e2e@9d700cfdd048af6d7301821454bd730b73ce4f90
+        with:
+          arc: 'false'
       - name: Test Trails on real Paper
         shell: bash
         run: |
-          set -o pipefail
-          mkdir -p build
-          ./gradlew --no-daemon plugwrightTest -Pe2eArcCoreJar=build/e2e-runtime/ArcCore-0.1.13.jar 2>&1 | tee build/plugwright-e2e.log
+          bash "$PAPER_E2E_RUN" build/plugwright plugwrightTest
           git diff --exit-code -- src/test/e2e/package-lock.json
       - name: Upload E2E results and Paper logs
         if: always()

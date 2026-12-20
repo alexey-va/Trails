@@ -3,6 +3,25 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@drownek/plugwright": "2.0.4"
+    "@drownek/plugwright": "2.0.4",
+    "minecraft-data": "3.120.0",
+    "minecraft-protocol": "https://codeload.github.com/suisarbre/node-minecraft-protocol/tar.gz/3473413d32ee09af55aa77579000391be3bb9753",
+    "mineflayer": "https://codeload.github.com/suisarbre/mineflayer/tar.gz/ad4af12611fd55309bb387b2b416212bffb0eddf",
+    "prismarine-chunk": "https://codeload.github.com/suisarbre/prismarine-chunk/tar.gz/a96fd7050163b5ae3cbce240deab453a03cd3bc2",
+    "prismarine-physics": "https://codeload.github.com/PrismarineJS/prismarine-physics/tar.gz/1667e81126f6bc372510b8a60d429948c7cdfe4e",
+    "protodef": "1.19.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "overrides": {
+    "minecraft-data": "$minecraft-data",
+    "minecraft-protocol": "$minecraft-protocol",
+    "prismarine-chunk": "$prismarine-chunk",
+    "prismarine-physics": "$prismarine-physics",
+    "mineflayer": "$mineflayer"
+  },
+  "scripts": {
+    "postinstall": "node \"${PAPER_E2E_INSTALL:-../../../../arc-core/.github/actions/paper-e2e/install-minecraft-data.cjs}\""
   }
 }

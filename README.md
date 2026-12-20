@@ -138,14 +138,19 @@ while every road block still exactly matches the committed snapshot, so it canno
 ## End-to-end tests on Paper
 
 ```bash
-./gradlew plugwrightTest
+# Run with the same arc-core checkout as the paper-e2e action pinned in build.yml.
+fixture="$PWD/../arc-core/.github/actions/paper-e2e"
+PAPER_E2E_ARC=false bash "$fixture/prepare.sh"
+set -o pipefail
+TEST_TIMEOUT=270000 bash "$fixture/run.sh" build/plugwright plugwrightTest
 ```
 
 The separate E2E suite uses [Plugwright 2.0.4](https://github.com/Drownek/plugwright)
-with Paper 1.21.11 and real Mineflayer clients. It verifies walking-induced trail wear,
+with Paper 26.3 build 277 and native Mineflayer clients using protocol 777. It verifies walking-induced trail wear,
 `/trails off` and `/trails on`, and a two-player Roads preview → commit → undo journey.
 The Roads check compares both clients and queries the authoritative server block during
-preview. Existing Kotest/MockBukkit tests remain part of `check`.
+preview and after a conflicting edit. Undo must leave both blocks alone until the conflict is resolved.
+Existing Kotest/MockBukkit tests remain part of `check`.
 
 Use Java 25 and leave localhost port 25565 available. Gradle downloads checksum-verified
 Node.js 22.14.0 and installs the npm dependencies recorded in `src/test/e2e/package-lock.json`.

@@ -1,7 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.gradle.api.file.DuplicatesStrategy
 import java.math.BigDecimal
-import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
@@ -65,6 +64,14 @@ dependencies {
 
 dependencyLocking {
     lockAllConfigurations()
+}
+
+// Locks pin versions, but the shared test kit still requests the old MockBukkit module name.
+configurations.matching { it.name == "testCompileClasspath" || it.name == "testRuntimeClasspath" }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("org.mockbukkit.mockbukkit:mockbukkit-v1.21"))
+            .using(module("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.134.1"))
+    }
 }
 
 java {
@@ -294,23 +301,8 @@ tasks.check {
 }
 
 // E2E runs separately from check: a disposable real Paper server and Mineflayer clients.
-val e2eArcCoreJar = providers.gradleProperty("e2eArcCoreJar").map { file(it) }
-val verifyE2eProvider = tasks.register("verifyE2eProvider") {
-    inputs.file(e2eArcCoreJar).optional()
-    doLast {
-        val provider = requireNotNull(e2eArcCoreJar.orNull) {
-            "Supply -Pe2eArcCoreJar=/absolute/path/ArcCore-0.1.13.jar for the real Paper fixture"
-        }
-        val digest = MessageDigest.getInstance("SHA-256").digest(provider.readBytes()).joinToString("") { "%02x".format(it) }
-        require(digest == "952cca75616a433f7ee02ea0a0d078b4b88291dafd62e7acb415be3952dbef10") {
-            "ArcCore 0.1.13 fixture checksum mismatch: $digest"
-        }
-    }
-}
-tasks.withType<me.drownek.plugwright.AbstractPlugwrightTask>().configureEach { dependsOn(verifyE2eProvider) }
-
 plugwright {
-    minecraftVersion.set("1.21.11")
+    minecraftVersion.set("26.3")
     runDir.set(layout.buildDirectory.dir("plugwright"))
     testsDir.set(layout.projectDirectory.dir("src/test/e2e"))
     downloadNode.set(true)
@@ -318,10 +310,14 @@ plugwright {
     acceptEula.set(true)
     jvmArgs.set(listOf("-Xms512M", "-Xmx2G", "-XX:ActiveProcessorCount=2"))
     writeFiles {
-        e2eArcCoreJar.orNull?.let { file("plugins/ArcCore.jar", it) }
+        file("plugins/ArcCore.jar", rootProject.file("build/paper-e2e/ArcCore.jar"))
         file("server.properties", projectDir.resolve("src/test/e2e/fixtures/server.properties"))
         file("plugins/Trails/config.yml", projectDir.resolve("src/test/e2e/fixtures/config.yml"))
         file("plugins/Trails/roads.yml", projectDir.resolve("src/main/resources/roads.yml").readText()
             .replaceFirst("enabled: false", "enabled: true"))
     }
+}
+
+tasks.named<me.drownek.plugwright.PlugwrightTestTask>("plugwrightTest") {
+    serverJarPath.set(rootProject.file("build/paper-e2e/paper.jar").absolutePath)
 }
