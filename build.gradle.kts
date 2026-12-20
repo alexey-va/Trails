@@ -16,7 +16,10 @@ repositories {
     mavenCentral()
     maven("https://repo.rus-crafting.ru/grocermc/") {
         name = "RusCrafting"
-        content { includeGroup("ru.ruscrafting.arc") }
+        content {
+            includeGroup("ru.ruscrafting.arc")
+            includeModule("ru.ruscrafting.thirdparty", "placeholderapi")
+        }
     }
     maven("https://repo.papermc.io/repository/maven-public/") {
         name = "PaperMC"
@@ -26,10 +29,6 @@ repositories {
             includeGroup("com.mojang")
             includeGroup("net.md-5")
         }
-    }
-    maven("https://repo.extendedclip.com/releases/") {
-        name = "PlaceholderAPI"
-        content { includeGroup("me.clip") }
     }
     maven("https://maven.playpro.com/") {
         name = "CoreProtect"
