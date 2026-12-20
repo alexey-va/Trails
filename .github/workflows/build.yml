@@ -29,7 +29,7 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - uses: alexey-va/arc-core/.github/actions/paper-tests@1346f3a75e6012700ad3a36161eace8e0fa41bad
+      - uses: alexey-va/arc-core/.github/actions/paper-tests@2c31fde13cefe2392953f7af7ea7bca666bb2e87
       - run: ./gradlew --init-script "$PAPER_TEST_INIT" --no-daemon --build-cache test shadowJar verifyPluginArtifact
       - name: Save JVM test results
         if: always()
