@@ -52,7 +52,7 @@ jobs:
           distribution: temurin
           java-version: "25"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - uses: alexey-va/arc-core/.github/actions/paper-e2e@1346f3a75e6012700ad3a36161eace8e0fa41bad
+      - uses: alexey-va/arc-core/.github/actions/paper-e2e@8b0d13b7e1bfc5701f69816399229337054e17e1
         with:
           arc: 'false'
       - name: Test Trails on real Paper
