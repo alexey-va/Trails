@@ -29,7 +29,7 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - uses: alexey-va/arc-core/.github/actions/paper-tests@1a70bc5109925f4ddbdd1d30354dcd814dfdd312
+      - uses: alexey-va/arc-core/.github/actions/paper-tests@1346f3a75e6012700ad3a36161eace8e0fa41bad
       - run: ./gradlew --init-script "$PAPER_TEST_INIT" --no-daemon --build-cache test shadowJar verifyPluginArtifact
       - name: Save JVM test results
         if: always()
@@ -52,14 +52,13 @@ jobs:
           distribution: temurin
           java-version: "25"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - uses: alexey-va/arc-core/.github/actions/paper-e2e@1a70bc5109925f4ddbdd1d30354dcd814dfdd312
+      - uses: alexey-va/arc-core/.github/actions/paper-e2e@1346f3a75e6012700ad3a36161eace8e0fa41bad
         with:
           arc: 'false'
       - name: Test Trails on real Paper
         shell: bash
         run: |
-          bash "$PAPER_E2E_RUN" build/plugwright plugwrightTest
-          git diff --exit-code -- src/test/e2e/package-lock.json
+          bash "$PAPER_E2E_RUN" build/plugwright --shared-client plugwrightTest
       - name: Upload E2E results and Paper logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

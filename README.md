@@ -142,7 +142,7 @@ while every road block still exactly matches the committed snapshot, so it canno
 fixture="$PWD/../arc-core/.github/actions/paper-e2e"
 PAPER_E2E_ARC=false bash "$fixture/prepare.sh"
 set -o pipefail
-TEST_TIMEOUT=270000 bash "$fixture/run.sh" build/plugwright plugwrightTest
+TEST_TIMEOUT=270000 bash "$fixture/run.sh" build/plugwright --shared-client plugwrightTest
 ```
 
 The separate E2E suite uses [Plugwright 2.0.4](https://github.com/Drownek/plugwright)
@@ -153,7 +153,7 @@ preview and after a conflicting edit. Undo must leave both blocks alone until th
 Existing Kotest/MockBukkit tests remain part of `check`.
 
 Use Java 25 and leave localhost port 25565 available. Gradle downloads checksum-verified
-Node.js 22.14.0 and installs the npm dependencies recorded in `src/test/e2e/package-lock.json`.
+Node.js 22.14.0 and installs the npm dependencies from the lockfile in the pinned `paper-e2e` action.
 The configured task accepts the Minecraft EULA for the disposable test server. It binds
 only to 127.0.0.1 and stores its world, logs, and plugin data in `build/plugwright/`.
 Each run clears the test data while retaining server download caches. Roads is enabled
@@ -161,7 +161,7 @@ only in the staged test configuration; packaged gameplay defaults are unchanged.
 
 GitHub Actions runs this suite in the separate `e2e` job on Ubuntu with Java 25.
 The `trails-paper-e2e` artifact retains the test console output and Paper logs for seven days,
-including failed runs. To run one scenario locally, use `-PtestNames="road preview"`.
+including failed runs. The CI runner rejects filtered or empty runs.
 
 ## Build
 
